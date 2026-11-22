@@ -126,12 +126,203 @@ def test_plan_shapes():
         )
         case(
             "a missing source is reported, not transferred",
-            [j for j in jobs if j[2] is None] == [(sources[2][0], None, None, None)],
+            [j for j in jobs if j[2] is None]
+            == [(f"{sources[2][0]}: not present", None, None, None)],
         )
         case(
             "local prefix builds absolute destinations",
             csb.plan_jobs(sources, "/b/m/")[0][3] == "/b/m/projects/",
         )
+
+
+def make_profiles(home: pathlib.Path):
+    """A home with a default config dir, two profiles and look-alikes."""
+    main = home / ".claude" / "projects"
+    (main / "-home-main").mkdir(parents=True)
+    (main / "-home-main" / "m.jsonl").write_text("main\n")
+    (home / ".claude" / "history.jsonl").write_text("main history\n")
+    work = home / ".claude-work"
+    (work / "projects" / "-home-shared").mkdir(parents=True)
+    (work / "projects" / "-home-shared" / "s.jsonl").write_text("shared\n")
+    (work / "projects" / "-home-own").mkdir()
+    (work / "projects" / "-home-own" / "o.jsonl").write_text("own\n")
+    (work / "history.jsonl").write_text("work history\n")
+    (work / "sessions").mkdir()
+    (work / "sessions" / "1.json").write_text("{}\n")
+    (work / "settings.json").write_text('{"not": "session data"}\n')
+    # The usual arrangement: the profile's project linked into the default dir.
+    (main / "-home-shared").symlink_to(work / "projects" / "-home-shared")
+    # A profile with nothing but a prompt history.
+    (home / ".claude-old").mkdir()
+    (home / ".claude-old" / "history.jsonl").write_text("old history\n")
+    # A profile reached through a symlink keeps the link's name.
+    elsewhere = home / "elsewhere" / "cfg"
+    (elsewhere / "projects" / "-home-far").mkdir(parents=True)
+    (elsewhere / "projects" / "-home-far" / "f.jsonl").write_text("far\n")
+    (home / ".claude-linked").symlink_to(elsewhere)
+    # Not profiles: scratch space, a plain file, a dangling link.
+    (home / ".claude-tmp" / "claude-1000").mkdir(parents=True)
+    (home / ".claude-tmp" / "claude-1000" / "x.jsonl").write_text("scratch\n")
+    (home / ".claude-notes").write_text("a file\n")
+    (home / ".claude-gone").symlink_to(home / "nowhere")
+    return [
+        (str(main), "projects", []),
+        (str(home / ".claude" / "history.jsonl"), "history.jsonl", []),
+        *csb.profile_sources(str(home)),
+    ]
+
+
+def test_profiles():
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        home = pathlib.Path(td)
+        sources = make_profiles(home)
+        got = {name for _src, name, _f in sources if name.startswith("profiles/")}
+        case(
+            "profiles are found with only the parts they have",
+            got
+            == {
+                "profiles/.claude-work/projects",
+                "profiles/.claude-work/history.jsonl",
+                "profiles/.claude-work/sessions",
+                "profiles/.claude-old/history.jsonl",
+                "profiles/.claude-linked/projects",
+            },
+            sorted(got),
+        )
+        case(
+            "an unreadable home gives no profiles, not an error",
+            csb.profile_sources(str(home / "missing")) == [],
+        )
+        jobs = csb.plan_jobs(sources, "tim@host:")
+        by_dest = {}
+        for label, extra, src, dest in jobs:
+            if dest:
+                by_dest.setdefault(dest, []).append((label, extra, src))
+        case(
+            "a profile's file goes into the profile's directory",
+            [j[2] for j in by_dest.get("tim@host:profiles/.claude-work/", [])]
+            == [str(home / ".claude-work" / "history.jsonl")],
+            by_dest.get("tim@host:profiles/.claude-work/"),
+        )
+        work = by_dest.get("tim@host:profiles/.claude-work/projects/", [])
+        case(
+            "a project already sent through ~/.claude/projects is left out",
+            len(work) == 1 and work[0][1] == ["--exclude=/-home-shared"],
+            work,
+        )
+        case(
+            "a directory is never the source of two jobs",
+            len([j[2] for j in jobs if j[2]]) == len({j[2] for j in jobs if j[2]}),
+            [j[2] for j in jobs],
+        )
+        again = csb.plan_jobs([sources[0], sources[0]], "tim@host:")
+        case(
+            "a source listed twice is sent once",
+            [j[2] is None for j in again] == [False, False, True]
+            and "already sent" in again[-1][0],
+            again,
+        )
+
+        if shutil.which("rsync") is None:
+            print("skip real rsync profile layout: rsync not installed")
+            return
+        dest = home / "dest"
+        dest.mkdir()
+        for round_no in (1, 2):
+            for _label, extra, src, dst in csb.plan_jobs(sources, f"{dest}/"):
+                if src is None:
+                    continue
+                r = subprocess.run(
+                    [
+                        "rsync",
+                        *csb.RSYNC_OPTS,
+                        *csb.RSYNC_REMOTE_OPTS,
+                        *extra,
+                        src,
+                        dst,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                case(
+                    f"round {round_no}: rsync {dst[len(str(dest)) :]} exits 0",
+                    r.returncode == 0,
+                    r.stderr,
+                )
+        prof = dest / "profiles"
+        case(
+            "profile transcripts land under profiles/<name>/projects",
+            (prof / ".claude-work/projects/-home-own/o.jsonl").read_text() == "own\n",
+        )
+        case(
+            "each profile keeps its own prompt history",
+            (prof / ".claude-work/history.jsonl").read_text() == "work history\n"
+            and (prof / ".claude-old/history.jsonl").read_text() == "old history\n"
+            and (dest / "history.jsonl").read_text() == "main history\n",
+        )
+        case(
+            "the shared project is stored once, under projects/",
+            (dest / "projects/-home-shared/s.jsonl").read_text() == "shared\n"
+            and not (prof / ".claude-work/projects/-home-shared").exists(),
+        )
+        case(
+            "a symlinked profile is copied as a directory under the link's name",
+            (prof / ".claude-linked/projects/-home-far/f.jsonl").read_text() == "far\n"
+            and not (prof / ".claude-linked").is_symlink(),
+        )
+        case(
+            "profile session registry copied",
+            (prof / ".claude-work/sessions/1.json").exists(),
+        )
+        case(
+            "nothing else of a profile is sent",
+            sorted(p.name for p in (prof / ".claude-work").iterdir())
+            == ["history.jsonl", "projects", "sessions"],
+            sorted(p.name for p in (prof / ".claude-work").iterdir()),
+        )
+        case(
+            "look-alikes are not treated as profiles",
+            sorted(p.name for p in prof.iterdir())
+            == [".claude-linked", ".claude-old", ".claude-work"],
+            sorted(p.name for p in prof.iterdir()),
+        )
+    case(
+        "the real SOURCES include the session registry",
+        ("~/.claude/sessions", "sessions", []) in csb.SOURCES,
+    )
+
+
+def test_cannot_start_and_lock():
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        real_state, real_which = csb.STATE_DIR, csb.shutil.which
+        csb.STATE_DIR = pathlib.Path(td) / "state"
+        csb.shutil.which = lambda _name: None
+        log = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(log):
+                code = csb.main()
+        finally:
+            csb.shutil.which = real_which
+        case(
+            "a run that cannot start exits 2 and says why",
+            code == 2 and "rsync not installed" in log.getvalue(),
+            (code, log.getvalue()),
+        )
+        case(
+            "a run that cannot start is recorded as a failure",
+            (csb.STATE_DIR / "failing-since").exists()
+            and not (csb.STATE_DIR / "last-success").exists(),
+        )
+        first = csb.acquire_lock()
+        second = csb.acquire_lock()
+        case("the lock is taken once", first is not None and second is None)
+        first.close()
+        third = csb.acquire_lock()
+        case("the lock is free again after the holder closes it", third is not None)
+        if third is not None:
+            third.close()
+        csb.STATE_DIR = real_state
 
 
 def test_escape():
@@ -364,6 +555,8 @@ def test_update_state():
 
 if __name__ == "__main__":
     test_plan_shapes()
+    test_profiles()
+    test_cannot_start_and_lock()
     test_escape()
     test_real_rsync_layout()
     test_run_rsync()

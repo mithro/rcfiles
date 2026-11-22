@@ -848,7 +848,8 @@ function tmux_saver {
 
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage
-	# (~/.claude/projects, history.jsonl, todos, episodic-memory archive) to
+	# (~/.claude and every ~/.claude-* profile: projects, history.jsonl, todos,
+	# sessions; plus the episodic-memory archive and Claude Desktop state) to
 	# big-storage:/backups/machines/<machine>/claude-sessions/. Exists because
 	# Claude Code's cleanupPeriodDays sweep deleted months of transcripts on
 	# 2026-09-12 (see bin/claude-sessions-backup.py for the design).

@@ -5,12 +5,19 @@ Copies, without ever deleting on the destination:
   ~/.claude/projects/                       transcripts + per-project memory
   ~/.claude/history.jsonl                   prompt history
   ~/.claude/todos/                          per-session todo state
+  ~/.claude/sessions/                       live pid -> session id registry
   ~/.config/superpowers/conversation-archive/   episodic-memory plugin archive
   ~/.config/Claude/                         Claude Desktop state (see below)
+  ~/.claude-*/                              other profiles (see below)
 
 Destination: /backups/machines/<this-machine>/claude-sessions/ on
 big-storage.welland.mithis.com, holding projects/, history.jsonl, todos/,
-conversation-archive/, claude-desktop/ and .last-backup directly.
+sessions/, conversation-archive/, claude-desktop/, profiles/ and .last-backup
+directly. On big-storage itself this is a local copy; everywhere else it is
+rsync over ssh using the dedicated key ~/.ssh/keys/claude-sessions-backup,
+which big-storage's authorized_keys pins with rrsync to that one directory (so
+a leaked key can only touch its own machine's backup). Run hourly by
+claude-sessions-backup.timer.
 
 Claude Desktop: the transcripts of its Code sessions are ordinary Claude Code
 sessions and already land in ~/.claude/projects. ~/.config/Claude holds what
@@ -19,11 +26,22 @@ cliSessionId, starred/archived), Cowork state (local-agent-mode-sessions/),
 scratch workspaces, git-shadow refs, claude_desktop_config.json (MCP servers,
 preferences) and logs. DESKTOP_EXCLUDES leaves out caches, the bundled Claude
 Code binaries (~350 MB per version) and the Chromium login/browser state
-(Cookies, config.json's oauth:tokenCache, Local Storage, IndexedDB, ...). On big-storage itself this is
-a local copy; everywhere else it is rsync over ssh using the dedicated key
-~/.ssh/keys/claude-sessions-backup, which big-storage's authorized_keys pins
-with rrsync to that one directory (so a leaked key can only touch its own
-machine's backup). Run hourly by claude-sessions-backup.timer.
+(Cookies, config.json's oauth:tokenCache, Local Storage, IndexedDB, ...).
+
+Other profiles: Claude Code run with CLAUDE_CONFIG_DIR=~/.claude-<name> (a
+second account, an isolated experiment, an old config dir kept aside) keeps
+its own projects/, history.jsonl, todos/ and sessions/ there. Every directory
+matching ~/.claude-* that has a projects/ or a history.jsonl is a profile and
+is sent to profiles/<directory name>/, with the same four names inside. (Until
+2026-11-22 a profile's transcripts were only backed up where something had
+symlinked its project directories into ~/.claude/projects, and its prompt
+history never was.)
+
+Nothing is sent twice: a project directory that an earlier source already
+sent (a profile's project that is symlinked into ~/.claude/projects is the
+usual case) is left out of the later one. To restore a profile, take
+profiles/<name>/projects/ plus the projects/ entries that ~/.claude/projects
+links into it.
 
 Why no --delete: Claude Code's cleanupPeriodDays sweep deletes local
 transcripts; the whole point of this backup is that those deletions do NOT
@@ -34,15 +52,20 @@ which bash/include/claude-sessions-backup prints at shell start. It is empty
 while backups are fresh; it names this machine when its last full success is
 older than STALE_AFTER, and on big-storage it also names every other machine
 whose .last-backup is that old. (From 2026-09-30 to 2026-11-18 every machine
-failed hourly and only the journal knew.)
+failed hourly and only the journal knew.) A run that cannot even start (no
+rsync, no key, /backups not mounted) counts as a failed run for this.
 
 Transient failures: a job whose rsync exits with a connection-level code
 (RETRY_ON) is tried again after each delay in RETRY_DELAYS, so a cross-site
 tunnel or resolver blip of a minute or two costs nothing. A job that still
 fails counts as failed and the timer tries again next hour.
+
+Only one run at a time: a run started while another holds the lock (a manual
+run during the hourly one) exits at once without touching the state.
 """
 
 import datetime
+import fcntl
 import fnmatch
 import os
 import pathlib
@@ -119,13 +142,14 @@ DESKTOP_EXCLUDES = [
     "/Sessions",
 ]
 
-# (source, name under claude-sessions/, extra rsync filter options). Whether a
+# (source, path under claude-sessions/, extra rsync filter options). Whether a
 # source is a directory or a file is decided when it is looked at; see
-# plan_jobs() for how each is sent.
+# plan_jobs() for how each is sent. profile_sources() adds the other profiles.
 SOURCES = [
     ("~/.claude/projects", "projects", []),
     ("~/.claude/history.jsonl", "history.jsonl", []),
     ("~/.claude/todos", "todos", []),
+    ("~/.claude/sessions", "sessions", []),
     ("~/.config/superpowers/conversation-archive", "conversation-archive", []),
     (
         "~/.config/Claude",
@@ -134,9 +158,17 @@ SOURCES = [
     ),
 ]
 
+# What a profile directory (~/.claude-<name>) is recognised by, and what is
+# taken from it: the same four things as from ~/.claude itself.
+PROFILE_GLOB = ".claude-*"
+PROFILE_MARKERS = ("projects", "history.jsonl")
+PROFILE_PARTS = ("projects", "history.jsonl", "todos", "sessions")
+
 RSYNC_OPTS = [
     "-a",
     "--partial",
+    # Create missing parents of a nested destination (profiles/<name>/...).
+    "--mkpath",
     "--timeout=900",
     "--exclude=*.tmp",
     "--exclude=*.lock",
@@ -144,6 +176,10 @@ RSYNC_OPTS = [
 ]
 # 24 = "some source files vanished": normal while sessions are being written.
 RSYNC_OK = (0, 24)
+# Added for transfers over ssh only. Transcripts are JSON text and compress
+# several-fold, and desktop reaches big-storage over a ~1 MB/s cross-site link
+# (2026-11-22: 100 MB took most of two minutes).
+RSYNC_REMOTE_OPTS = ["--compress"]
 # Exit codes of a transfer that never got going, as opposed to one that ran and
 # hit a file problem: ssh could not resolve, connect or authenticate (255), the
 # stream broke (12) or an I/O timeout hit (30). Between the sites these are what
@@ -205,8 +241,37 @@ def run_rsync(label: str, args: list) -> subprocess.CompletedProcess:
         time.sleep(delay)
 
 
+def profile_sources(home: str) -> list:
+    """SOURCES entries for every other Claude Code profile under home.
+
+    A profile is a directory (or a symlink to one) matching PROFILE_GLOB that
+    holds at least one of PROFILE_MARKERS, which leaves out scratch
+    directories such as ~/.claude-tmp. Only the parts that exist are listed,
+    so a profile without todos/ does not produce an hourly "not present" line.
+    """
+    out = []
+    try:
+        names = sorted(os.listdir(home))
+    except OSError:
+        return out
+    for name in names:
+        root = os.path.join(home, name)
+        if not fnmatch.fnmatchcase(name, PROFILE_GLOB) or not os.path.isdir(root):
+            continue
+        if not any(os.path.exists(os.path.join(root, m)) for m in PROFILE_MARKERS):
+            continue
+        out.extend(
+            (os.path.join(root, part), f"profiles/{name}/{part}", [])
+            for part in PROFILE_PARTS
+            if os.path.exists(os.path.join(root, part))
+        )
+    return out
+
+
 def plan_jobs(sources, dest_prefix: str):
     """Turn SOURCES into rsync jobs: (label, extra_opts, rsync_src, rsync_dest).
+
+    A source that is not transferred gives (reason, None, None, None).
 
     Arguments are built as strings on purpose. rsync gives a trailing slash on
     the source meaning ("the contents of"), and pathlib drops it: the first
@@ -214,7 +279,7 @@ def plan_jobs(sources, dest_prefix: str):
     copied the directory *into* projects/, leaving projects/projects/ on the
     server.
 
-    A file is sent into the destination directory under its own name, never to
+    A file is sent into its destination directory under its own name, never to
     a named destination: since rsync 3.5.0 rrsync rewrites an existing
     regular-file destination to /proc/self/fd/N, and rsync then fails with
     "delete_file: unlink(N) failed: Operation not permitted" trying to replace
@@ -228,28 +293,52 @@ def plan_jobs(sources, dest_prefix: str):
     that the source's own top-level `--exclude=/pattern` filters match is not
     followed: its separate job carries no filters, so following it would send
     exactly what was excluded (e.g. a Cache or Local Storage linked elsewhere).
+
+    A directory is sent once per run. A source directory, or a top-level
+    directory entry of one, whose resolved path an earlier job already sent is
+    left out: that is how a profile's projects that are also linked into
+    ~/.claude/projects avoid being stored twice. Sources are therefore in
+    priority order, ~/.claude first.
     """
     jobs = []
+    sent = set()
     for src, name, filters in sources:
         path = os.path.expanduser(src)
         if not os.path.exists(path):
-            jobs.append((src, None, None, None))
+            jobs.append((f"{src}: not present", None, None, None))
             continue
         if not os.path.isdir(path):
-            jobs.append((src, list(filters), path, f"{dest_prefix}./"))
+            parent = os.path.dirname(name)
+            dest = f"{dest_prefix}{parent}/" if parent else f"{dest_prefix}./"
+            jobs.append((src, list(filters), path, dest))
             continue
         real = os.path.realpath(path)
+        if real in sent:
+            jobs.append(
+                (f"{src}/: already sent by an earlier source", None, None, None)
+            )
+            continue
+        sent.add(real)
         top_excludes = [
             f[len("--exclude=/") :] for f in filters if f.startswith("--exclude=/")
         ]
-        linked = sorted(
-            e.name
-            for e in os.scandir(real)
-            if e.is_symlink()
-            and e.is_dir(follow_symlinks=True)
-            and not any(fnmatch.fnmatchcase(e.name, p) for p in top_excludes)
-        )
-        excludes = [f"--exclude=/{rsync_escape(n)}" for n in linked]
+        linked, left_out = [], []
+        for entry in sorted(os.scandir(real), key=lambda e: e.name):
+            if not entry.is_dir(follow_symlinks=True) or any(
+                fnmatch.fnmatchcase(entry.name, p) for p in top_excludes
+            ):
+                continue
+            target = os.path.realpath(entry.path)
+            if target in sent:
+                left_out.append(entry.name)
+                continue
+            sent.add(target)
+            if entry.is_symlink():
+                linked.append((entry.name, target))
+        excludes = [
+            f"--exclude=/{rsync_escape(n)}"
+            for n in sorted([*left_out, *(n for n, _t in linked)])
+        ]
         jobs.append(
             (
                 f"{src}/",
@@ -258,16 +347,10 @@ def plan_jobs(sources, dest_prefix: str):
                 f"{dest_prefix}{name}/",
             )
         )
-        for n in linked:
-            target = os.path.realpath(os.path.join(real, n))
-            jobs.append(
-                (
-                    f"{src}/{n}/ -> {target}/",
-                    [],
-                    f"{target}/",
-                    f"{dest_prefix}{name}/{n}/",
-                )
-            )
+        jobs.extend(
+            (f"{src}/{n}/ -> {target}/", [], f"{target}/", f"{dest_prefix}{name}/{n}/")
+            for n, target in linked
+        )
     return jobs
 
 
@@ -336,40 +419,68 @@ def update_state(succeeded: bool, now: datetime.datetime, extra_warnings) -> lis
     return warnings
 
 
+def acquire_lock():
+    """Take the one-run-at-a-time lock; None when another run holds it.
+
+    The returned file must stay open for as long as the lock is wanted.
+    """
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(STATE_DIR / "lock", "w")  # noqa: SIM115 - held for the whole run
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def finish(failures: int, now: datetime.datetime, extra_warnings) -> int:
+    """Record the run's outcome, print any staleness warnings, give the exit code."""
+    for w in update_state(failures == 0, now, extra_warnings):
+        print(f"  WARNING {w}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+def cannot_start(reason: str) -> int:
+    """A run that could not begin is a failed run: it must age into a warning too."""
+    print(reason, file=sys.stderr)
+    finish(1, datetime.datetime.now(datetime.UTC), [])
+    return 2
+
+
 def main() -> int:
+    if shutil.which("rsync") is None:
+        return cannot_start("rsync not installed")
     label = machine_label()
     local = socket.gethostname().split(".")[0] == "big-storage"
     if local:
         # Never recreate /backups/machines on the root fs when the volume isn't
         # mounted (as happened after the 2026-10-20 crash).
         if not os.path.ismount("/backups") or not BACKUP_ROOT.is_dir():
-            print(
-                f"/backups is not mounted (or {BACKUP_ROOT} is missing); refusing to back up",
-                file=sys.stderr,
+            return cannot_start(
+                f"/backups is not mounted (or {BACKUP_ROOT} is missing); refusing to back up"
             )
-            return 2
         dest_root = BACKUP_ROOT / label / "claude-sessions"
         dest_root.mkdir(parents=True, exist_ok=True)
         dest_prefix = f"{dest_root}/"
         rsync_base = ["rsync", *RSYNC_OPTS]
     else:
         if not KEY.exists():
-            print(
-                f"missing ssh key {KEY}; generate it and authorize it on {BACKUP_HOST}",
-                file=sys.stderr,
+            return cannot_start(
+                f"missing ssh key {KEY}; generate it and authorize it on {BACKUP_HOST}"
             )
-            return 2
         # rrsync on the server makes paths relative to this machine's claude-sessions dir.
         dest_prefix = f"tim@{BACKUP_HOST}:"
-        rsync_base = ["rsync", *RSYNC_OPTS, "-e", SSH]
+        rsync_base = ["rsync", *RSYNC_OPTS, *RSYNC_REMOTE_OPTS, "-e", SSH]
 
     print(
         f"claude-sessions-backup: {label} -> {'local ' + str(dest_root) if local else BACKUP_HOST}"
     )
+    sources = [*SOURCES, *profile_sources(os.path.expanduser("~"))]
     failures = 0
-    for job_label, extra, src, dest in plan_jobs(SOURCES, dest_prefix):
+    for job_label, extra, src, dest in plan_jobs(sources, dest_prefix):
         if src is None:
-            print(f"  skip {job_label}: not present")
+            print(f"  skip {job_label}")
             continue
         r = run_rsync(job_label, [*rsync_base, *extra, src, dest])
         stats = {
@@ -407,16 +518,16 @@ def main() -> int:
                 print(f"  FAIL marker: {r.stderr.strip()[:500]}", file=sys.stderr)
 
     others = stale_machines(BACKUP_ROOT, now, skip=label) if local else []
-    for w in update_state(failures == 0, now, others):
-        print(f"  WARNING {w}", file=sys.stderr)
+    code = finish(failures, now, others)
     print(f"  done at {stamp.strip()} with {failures} failure(s)")
-    return 1 if failures else 0
+    return code
 
 
 if __name__ == "__main__":
-    if shutil.which("rsync") is None:
-        print("rsync not installed", file=sys.stderr)
-        sys.exit(2)
+    lock = acquire_lock()
+    if lock is None:
+        print("claude-sessions-backup: another run is in progress; not starting")
+        sys.exit(0)
     started = time.monotonic()
     code = main()
     print(f"  took {time.monotonic() - started:.0f}s")
