@@ -22,6 +22,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+
+# bin/ is on PATH via setup.sh's symlinks: leave no __pycache__ behind in it.
+sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -314,15 +318,400 @@ def test_cannot_start_and_lock():
             (csb.STATE_DIR / "failing-since").exists()
             and not (csb.STATE_DIR / "last-success").exists(),
         )
-        first = csb.acquire_lock()
-        second = csb.acquire_lock()
-        case("the lock is taken once", first is not None and second is None)
-        first.close()
-        third = csb.acquire_lock()
-        case("the lock is free again after the holder closes it", third is not None)
-        if third is not None:
-            third.close()
-        csb.STATE_DIR = real_state
+        try:
+            first = csb.acquire_lock()
+            second = csb.acquire_lock()
+            case("the lock is taken once", first is not None and second is None)
+            first.close()
+            third = csb.acquire_lock()
+            case("the lock is free again after the holder closes it", third is not None)
+            if third is not None:
+                third.close()
+        finally:
+            csb.STATE_DIR = real_state
+
+
+def test_symlinks():
+    """What is followed, what is refused, and what is reported as not backed up."""
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        root = pathlib.Path(td)
+        src = root / "cfg" / "projects"
+        (src / "-proj" / "sub").mkdir(parents=True)
+        (src / "-proj" / "a.jsonl").write_text("a\n")
+        (src / "-other" / "memory").mkdir(parents=True)
+        (src / "-other" / "memory" / "m.md").write_text("m\n")
+        outside = root / "outside"
+        (outside / "notes").mkdir(parents=True)
+        (outside / "notes" / "n.md").write_text("n\n")
+        (outside / "shared.jsonl").write_text("shared\n")
+        (outside / "history.jsonl").write_text("real history\n")
+        (outside / "elsewhere.jsonl").write_text("renamed\n")
+        # In-tree relative link: kept as a link. Out-of-tree: left out, reported.
+        (src / "-proj" / "memory").symlink_to("../-other/memory")
+        (src / "-proj" / "sub" / "notes").symlink_to(outside / "notes")
+        (src / "-proj" / "shared.jsonl").symlink_to(outside / "shared.jsonl")
+        (src / "-proj" / "dangling").symlink_to(root / "nowhere")
+        # A top-level link to an ancestor of the source must never be followed.
+        (src / "-everything").symlink_to(root)
+        (root / "cfg" / "history.jsonl").symlink_to(outside / "history.jsonl")
+        (root / "cfg" / "tasks").symlink_to(outside / "elsewhere.jsonl")
+        sources = [
+            (str(src), "projects", []),
+            (str(root / "cfg" / "history.jsonl"), "history.jsonl", []),
+            (str(root / "cfg" / "tasks"), "tasks", []),
+        ]
+        problems = []
+        jobs = csb.plan_jobs(sources, f"{root}/dest/", problems)
+        case(
+            "a link to something containing the source is refused and reported",
+            not any(j[2] == f"{root}/" for j in jobs)
+            and "--exclude=/-everything" in jobs[0][1]
+            and any("-everything is a symlink" in p for p in problems),
+            (jobs[0][1], problems),
+        )
+        case(
+            "a symlinked file source is sent from the file it points to",
+            any(j[2] == str(outside / "history.jsonl") for j in jobs),
+            [j[2] for j in jobs],
+        )
+        case(
+            "a symlinked file source with another name is reported, not sent",
+            any("cfg/tasks is a symlink" in p for p in problems)
+            and not any(j[2] and j[2].endswith("elsewhere.jsonl") for j in jobs),
+            problems,
+        )
+        case(
+            "links leading out of what is sent are reported",
+            any("sub/notes is a symlink" in p for p in problems)
+            and any("-proj/shared.jsonl is a symlink" in p for p in problems),
+            problems,
+        )
+        case(
+            "in-tree and dangling links are not reported",
+            not any("-proj/memory" in p or "dangling" in p for p in problems),
+            problems,
+        )
+        both = csb.plan_jobs(
+            [*sources, (str(outside / "notes"), "notes", [])],
+            f"{root}/dest/",
+            again := [],
+        )
+        case(
+            "a link to something another job sends is not reported",
+            both and not any("sub/notes" in p for p in again),
+            again,
+        )
+        many = root / "many"
+        many.mkdir()
+        for i in range(csb.MAX_LINK_WARNINGS + 3):
+            (many / f"l{i}").symlink_to(outside / "shared.jsonl")
+        csb.plan_jobs([(str(many), "many", [])], f"{root}/dest/", capped := [])
+        case(
+            "a flood of such links is counted, not listed",
+            len(capped) == csb.MAX_LINK_WARNINGS + 1 and "3 more" in capped[-1],
+            capped,
+        )
+        if shutil.which("rsync") is None:
+            print("skip real rsync symlink check: rsync not installed")
+            return
+        dest = root / "dest"
+        dest.mkdir()
+        codes = [
+            subprocess.run(
+                ["rsync", *csb.RSYNC_OPTS, *extra, s, d],
+                capture_output=True,
+                check=False,
+            ).returncode
+            for _l, extra, s, d in jobs
+            if s
+        ]
+        proj = dest / "projects" / "-proj"
+        case("the transfers succeed", set(codes) == {0}, codes)
+        case(
+            "the in-tree link is stored as a link",
+            (proj / "memory").is_symlink() and (proj / "memory" / "m.md").exists(),
+        )
+        stored = [
+            str(p.relative_to(dest))
+            for p in dest.rglob("*")
+            if p.is_symlink() and p != proj / "memory"
+        ]
+        case("no link out of the tree reaches the destination", not stored, stored)
+        case(
+            "the symlinked history arrives as a file",
+            (dest / "history.jsonl").read_text() == "real history\n"
+            and not (dest / "history.jsonl").is_symlink(),
+        )
+
+
+FAKE_SSH = """#!/usr/bin/env python3
+# Stand-in for ssh + sshd + authorized_keys' forced command: rsync runs
+#   <rsh> -l user host rsync --server ...
+# and the server side sees that remote command in SSH_ORIGINAL_COMMAND.
+import os, sys
+args = sys.argv[1:]
+os.environ["SSH_ORIGINAL_COMMAND"] = " ".join(args[args.index("rsync"):])
+os.execv({rrsync!r}, [{rrsync!r}, "-wo", "-no-del", {dest!r}])
+"""
+
+
+def test_through_rrsync():
+    """The planned jobs, pushed through the server's real rrsync restriction."""
+    rrsync = shutil.which("rrsync")
+    if shutil.which("rsync") is None or rrsync is None:
+        print("skip rrsync cases: rsync or rrsync not installed")
+        return
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        home = pathlib.Path(td)
+        sources = make_profiles(home)
+        (home / ".claude-with space" / "projects" / "-p").mkdir(parents=True)
+        (home / ".claude-with space" / "projects" / "-p" / "x.jsonl").write_text("sp\n")
+        (home / ".claude-with space" / "history.jsonl").write_text("space history\n")
+        sources = [*sources[:2], *csb.profile_sources(str(home))]
+        dest = home / "server"
+        dest.mkdir()
+        ssh = home / "fake-ssh"
+        ssh.write_text(FAKE_SSH.format(rrsync=rrsync, dest=str(dest)))
+        ssh.chmod(0o755)
+        failed = []
+        for round_no in (1, 2):
+            (home / ".claude" / "history.jsonl").write_text("main history\n" * round_no)
+            for label, extra, src, dst in csb.plan_jobs(sources, "tim@host:"):
+                if src is None:
+                    continue
+                r = subprocess.run(
+                    ["rsync", *csb.RSYNC_OPTS, *csb.RSYNC_REMOTE_OPTS, "-e", str(ssh)]
+                    + [*extra, src, dst],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if r.returncode != 0:
+                    failed.append((round_no, label, r.returncode, r.stderr[-300:]))
+        case("every job is accepted by rrsync, twice over", not failed, failed)
+        case(
+            "an existing file is updated in place through rrsync",
+            (dest / "history.jsonl").read_text() == "main history\n" * 2,
+        )
+        case(
+            "nested profile destinations are created through rrsync",
+            (dest / "profiles/.claude-work/history.jsonl").read_text()
+            == "work history\n"
+            and (dest / "profiles/.claude-work/projects/-home-own/o.jsonl").exists()
+            and (dest / "profiles/.claude-linked/projects/-home-far/f.jsonl").exists(),
+        )
+        case(
+            "a profile name with a space survives the remote command line",
+            (dest / "profiles/.claude-with space/projects/-p/x.jsonl").read_text()
+            == "sp\n"
+            and (dest / "profiles/.claude-with space/history.jsonl").exists(),
+        )
+        case(
+            "the linked project is a directory on the server",
+            (dest / "projects/-home-shared/s.jsonl").exists()
+            and not (dest / "projects/-home-shared").is_symlink(),
+        )
+
+
+def test_run():
+    """run()/main() as on big-storage (the local-copy branch), start to finish."""
+    if shutil.which("rsync") is None:
+        print("skip run cases: rsync not installed")
+        return
+    saved = (
+        csb.STATE_DIR,
+        csb.BACKUP_ROOT,
+        csb.SOURCES,
+        csb.profile_sources,
+        csb.socket.gethostname,
+        csb.os.path.ismount,
+        csb.run_rsync,
+        csb.plan_jobs,
+    )
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        home = pathlib.Path(td)
+        sources = make_profiles(home)
+        (home / "backups").mkdir()
+        csb.STATE_DIR = home / "state"
+        csb.BACKUP_ROOT = home / "backups"
+        csb.SOURCES = sources[:2]
+        csb.profile_sources = lambda _home: sources[2:]
+        csb.socket.gethostname = lambda: "big-storage"
+        csb.os.path.ismount = lambda _p: True
+        dest = home / "backups" / "big-storage.welland.mithis.com" / "claude-sessions"
+        marker = dest / ".last-backup"
+
+        def go():
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = csb.main()
+            return code, out.getvalue(), err.getvalue()
+
+        try:
+            code, out, err = go()
+            case(
+                "a clean run exits 0 and stamps the destination and the state",
+                code == 0
+                and csb.parse_stamp(marker.read_text()) is not None
+                and (csb.STATE_DIR / "last-success").exists()
+                and (csb.STATE_DIR / "warning").read_text() == "",
+                (code, out, err),
+            )
+            case(
+                "a clean run copied the default dir and the profiles",
+                (dest / "projects/-home-main/m.jsonl").exists()
+                and (
+                    dest / "profiles/.claude-work/projects/-home-own/o.jsonl"
+                ).exists(),
+            )
+            marker.write_text("2026-01-01T00:00:00Z\n")
+            real_run = csb.run_rsync
+            calls = []
+
+            def one_bad(label, args):
+                calls.append(label)
+                if len(calls) == 2:
+                    return subprocess.CompletedProcess(args, 23, "", "some files\n")
+                return real_run(label, args)
+
+            csb.run_rsync = one_bad
+            code, out, err = go()
+            case(
+                "one failed job fails the run but the others still go",
+                code == 1 and len(calls) > 2 and "with 1 failure(s)" in out,
+                (code, len(calls), out),
+            )
+            case(
+                "a failed run leaves the marker alone and starts failing-since",
+                marker.read_text() == "2026-01-01T00:00:00Z\n"
+                and (csb.STATE_DIR / "failing-since").exists(),
+            )
+            calls.clear()
+
+            def down(label, args):
+                calls.append(label)
+                return subprocess.CompletedProcess(args, 255, "", "No route to host\n")
+
+            csb.run_rsync = down
+            code, out, err = go()
+            jobs = len([j for j in saved[7](csb.SOURCES + sources[2:], "x/") if j[2]])
+            case(
+                "an unreachable server ends the run after the first job",
+                code == 1
+                and len(calls) == 1
+                and f"with {jobs} failure(s)" in out
+                and "remaining job(s) not attempted" in err,
+                (code, len(calls), jobs, out, err),
+            )
+            csb.run_rsync = real_run
+            code, out, err = go()
+            case(
+                "the next clean run clears failing-since",
+                code == 0 and not (csb.STATE_DIR / "failing-since").exists(),
+                (code, err),
+            )
+
+            def boom(*_a, **_k):
+                raise RuntimeError("unexpected")
+
+            csb.plan_jobs = boom
+            code, out, err = go()
+            case(
+                "an unexpected error is a recorded failed run, with its traceback",
+                code == 3
+                and "RuntimeError: unexpected" in err
+                and (csb.STATE_DIR / "failing-since").exists(),
+                (code, err),
+            )
+            csb.plan_jobs = saved[7]
+            csb.SOURCES = [(str(home / "missing"), "projects", [])]
+            csb.profile_sources = lambda _home: []
+            (csb.STATE_DIR / "failing-since").unlink()
+            code, out, err = go()
+            case(
+                "a run with nothing to send is a failure, not a success",
+                code == 2
+                and "nothing to back up" in err
+                and (csb.STATE_DIR / "failing-since").exists(),
+                (code, err),
+            )
+            csb.os.path.ismount = lambda _p: False
+            code, out, err = go()
+            case(
+                "an unmounted /backups refuses to run",
+                code == 2 and "not mounted" in err,
+                (code, err),
+            )
+        finally:
+            (
+                csb.STATE_DIR,
+                csb.BACKUP_ROOT,
+                csb.SOURCES,
+                csb.profile_sources,
+                csb.socket.gethostname,
+                csb.os.path.ismount,
+                csb.run_rsync,
+                csb.plan_jobs,
+            ) = saved
+
+
+def test_shell_include():
+    """The shell-start warning, including the cases no run is alive to report."""
+    include = os.path.join(HERE, "..", "bash", "include", "claude-sessions-backup")
+    if shutil.which("bash") is None or not os.path.exists(include):
+        print("skip shell include cases: bash or the include is missing")
+        return
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        state = pathlib.Path(td) / "claude-sessions-backup"
+
+        def shown():
+            # `set -i` cannot be done after start-up; the include only reads $-.
+            r = subprocess.run(
+                ["bash", "--norc", "--noprofile", "-i", "-c", f'source "{include}"'],
+                env={**os.environ, "XDG_STATE_HOME": td},
+                capture_output=True,
+                text=True,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            return "\n".join(
+                ln for ln in r.stderr.splitlines() if "claude-sessions-backup:" in ln
+            )
+
+        case("no state directory, no output", shown() == "", shown())
+        state.mkdir()
+        (state / "warning").write_text("")
+        (state / "last-success").write_text("2026-11-22T00:00:00Z\n")
+        case("fresh state, no output", shown() == "", shown())
+        old = time.time() - 3 * 86400
+        os.utime(state / "last-success", (old, old))
+        got = shown()
+        case(
+            "a last-success nobody refreshes is reported by the shell itself",
+            "has not completed a backup since" in got,
+            got,
+        )
+        (state / "warning").write_text(
+            "claude-sessions-backup: this machine last succeeded 2026-11-19 00:00Z\n"
+            "claude-sessions-backup: other.example: stale\n"
+        )
+        got = shown()
+        case(
+            "the script's own warning is printed, without a second one from the shell",
+            "last succeeded" in got
+            and "other.example" in got
+            and "has not completed" not in got,
+            got,
+        )
+        (state / "last-success").unlink()
+        (state / "warning").write_text("")
+        (state / "failing-since").write_text("2026-11-19T00:00:00Z\n")
+        os.utime(state / "failing-since", (old, old))
+        case(
+            "without any success the first failure's age is used",
+            "has not completed a backup since" in shown(),
+            shown(),
+        )
 
 
 def test_escape():
@@ -330,6 +719,47 @@ def test_escape():
         "filter metacharacters are escaped",
         csb.rsync_escape("a[b]*?\\") == "a\\[b]\\*\\?\\\\",
     )
+    case(
+        "a backslash alone is left as it is",
+        csb.rsync_escape("back\\slash") == "back\\slash",
+        csb.rsync_escape("back\\slash"),
+    )
+    if shutil.which("rsync") is None:
+        print("skip real rsync escape check: rsync not installed")
+        return
+    # The escape only matters for the exclude of a linked entry: a pattern that
+    # fails to match lets rsync copy the link itself as well.
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        root = pathlib.Path(td)
+        names = ["odd[name]", "star*name", "what?name", "back\\slash", "mix[\\]x"]
+        (root / "src").mkdir()
+        for n in names:
+            (root / "targets" / n).mkdir(parents=True)
+            (root / "targets" / n / "f.jsonl").write_text(n)
+            (root / "src" / n).symlink_to(root / "targets" / n)
+        dest = root / "dest"
+        dest.mkdir()
+        codes = [
+            subprocess.run(
+                ["rsync", *csb.RSYNC_OPTS, *extra, src, dst],
+                capture_output=True,
+                check=False,
+            ).returncode
+            for _l, extra, src, dst in csb.plan_jobs(
+                [(str(root / "src"), "projects", [])], f"{dest}/"
+            )
+        ]
+        bad = [
+            n
+            for n in names
+            if (dest / "projects" / n).is_symlink()
+            or not (dest / "projects" / n / "f.jsonl").exists()
+        ]
+        case(
+            "linked entries with pattern characters arrive as directories",
+            set(codes) == {0} and not bad,
+            (codes, bad),
+        )
 
 
 def test_real_rsync_layout():
@@ -473,6 +903,15 @@ def test_run_rsync():
             [(23, "rsync: some files/attrs were not transferred\n"), (0, "")]
         )
         case("a file error is not retried", got[:2] == (23, 1), got[:2])
+        refusal = "/usr/bin/rrsync error: unsafe arg: projects/x\nrsync: connection unexpectedly closed\n"
+        got = scenario([(12, refusal), (0, "")])
+        case("an rrsync refusal is not retried", got[:2] == (12, 1), got[:2])
+        hostkey = "Host key verification failed.\r\n"
+        got = scenario([(255, hostkey), (0, "")])
+        case("a host key failure is not retried", got[:2] == (255, 1), got[:2])
+        busy = "/usr/bin/rrsync error: Another instance of rrsync is already accessing this directory.\n"
+        got = scenario([(12, busy), (0, "")])
+        case("a busy rrsync is waited for", got[:2] == (0, 2), got[:2])
         got = scenario([(24, "")])
         case("vanished source files are a success", got[:2] == (24, 1), got[:2])
     finally:
@@ -493,7 +932,33 @@ def test_stale_machines():
             d.mkdir(parents=True)
             (d / ".last-backup").write_text(stamp + "\n")
         (root / "no-backup.example").mkdir()
+        old = datetime.datetime(2026, 10, 1, tzinfo=UTC).timestamp()
+        for name in ("never.example", "new.example", "retired.example"):
+            (root / name / "claude-sessions").mkdir(parents=True)
+        os.utime(root / "never.example" / "claude-sessions", (old, old))
+        new = (now - datetime.timedelta(hours=1)).timestamp()
+        os.utime(root / "new.example" / "claude-sessions", (new, new))
+        (root / "retired.example" / "claude-sessions" / ".last-backup").write_text(
+            "2026-01-01T00:00:00Z\n"
+        )
+        (root / "retired.example" / "claude-sessions" / ".retired").write_text("")
+        (root / "binary.example" / "claude-sessions").mkdir(parents=True)
+        (root / "binary.example" / "claude-sessions" / ".last-backup").write_bytes(
+            b"\xff\xfe\x00garbage"
+        )
         got = csb.stale_machines(root, now, skip="self.example")
+        case(
+            "a machine that never completed a backup is reported once it is old",
+            any(w.startswith("never.example: no completed backup") for w in got)
+            and not any("new.example" in w for w in got),
+            got,
+        )
+        case("a retired machine is silent", not any("retired" in w for w in got), got)
+        case(
+            "a marker that is not text is reported, not raised",
+            any(w.startswith("binary.example: unreadable") for w in got),
+            got,
+        )
         case(
             "fresh machine is not reported",
             not any("fresh.example" in w for w in got),
@@ -510,12 +975,25 @@ def test_stale_machines():
             any(w.startswith("junk.example") for w in got),
             got,
         )
-        case("machines without a backup dir are ignored", len(got) == 2, got)
+        case(
+            "machines without a backup dir are ignored",
+            len(got) == 4 and not any("no-backup" in w for w in got),
+            got,
+        )
 
 
 def test_update_state():
+    real_state = csb.STATE_DIR
     with tempfile.TemporaryDirectory(dir=HERE) as td:
         csb.STATE_DIR = pathlib.Path(td) / "state"
+        try:
+            _update_state_cases()
+        finally:
+            csb.STATE_DIR = real_state
+
+
+def _update_state_cases():
+    if True:
         t0 = datetime.datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
         day = datetime.timedelta(days=1)
         warning = csb.STATE_DIR / "warning"
@@ -551,11 +1029,32 @@ def test_update_state():
             len(got) == 1 and "failing since" in got[0],
             got,
         )
+        # A full disk leaves an empty last-success: its mtime has to stand in.
+        last = csb.STATE_DIR / "last-success"
+        last.write_text("")
+        old = (t0 - 10 * day).timestamp()
+        os.utime(last, (old, old))
+        got = csb.update_state(False, t0 + 9 * day, [])
+        case(
+            "an empty last-success still ages into a warning",
+            len(got) == 1 and "last succeeded 2026-10-22" in got[0],
+            got,
+        )
+        case(
+            "state files are replaced whole, with no temporary left behind",
+            sorted(p.name for p in csb.STATE_DIR.iterdir())
+            == ["failing-since", "last-success", "warning"],
+            sorted(p.name for p in csb.STATE_DIR.iterdir()),
+        )
 
 
 if __name__ == "__main__":
     test_plan_shapes()
     test_profiles()
+    test_symlinks()
+    test_through_rrsync()
+    test_run()
+    test_shell_include()
     test_cannot_start_and_lock()
     test_escape()
     test_real_rsync_layout()
