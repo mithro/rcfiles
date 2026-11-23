@@ -55,8 +55,8 @@ def make_tree(root: pathlib.Path):
     (projects / "-home-linked").symlink_to(other)
     (projects / "odd[name]").mkdir()
     (root / "claude" / "history.jsonl").write_text("history\n")
-    # A Claude Desktop config dir with state worth keeping and state that is
-    # cache or credentials (names as found in ~/.config/Claude).
+    # A Claude Desktop config dir: session state, caches, bundled binaries and
+    # credentials (names as found in ~/.config/Claude). All of it is wanted.
     desktop = root / "desktop"
     for d in ("claude-code-sessions/acct/org", "Code Cache/js", "claude-code/2.1.325"):
         (desktop / d).mkdir(parents=True)
@@ -66,25 +66,27 @@ def make_tree(root: pathlib.Path):
     (desktop / "claude-code/2.1.325/claude").write_text("binary\n")
     (desktop / "config.json").write_text('{"oauth:tokenCache": "secret"}\n')
     (desktop / "Cookies").write_text("cookies\n")
-    (desktop / "Cookies-journal").write_text("")
-    # Excluded names deeper down must be kept: the excludes are top-level only.
-    (desktop / "scratch-workspaces/Cache").mkdir(parents=True)
-    (desktop / "scratch-workspaces/Cache/keep").write_text("user file\n")
-    (desktop / "scratch-workspaces/config.json").write_text("{}\n")
-    # An excluded entry that is a symlink to a directory elsewhere must not be
-    # followed by plan_jobs' separate linked-directory job.
+    # A top-level entry linked to another volume is sent as its contents.
     elsewhere = root / "elsewhere-local-storage"
     elsewhere.mkdir()
     (elsewhere / "leveldb").write_text("session token\n")
     (desktop / "Local Storage").symlink_to(elsewhere)
     # Take the desktop filters from the real SOURCES so a broken wiring there
     # is caught; only the path is swapped for the test tree.
-    filters = next(f for _s, n, f in csb.SOURCES if n == "claude-desktop")
+    desktop_filters = next(f for _s, n, f in csb.SOURCES if n == "claude-desktop")
+    # A source with top-level excludes, for the filter mechanism itself.
+    filtered = root / "filtered"
+    (filtered / "Cache").mkdir(parents=True)
+    (filtered / "Cache/x").write_text("cache\n")
+    (filtered / "sub/Cache").mkdir(parents=True)
+    (filtered / "sub/Cache/keep").write_text("kept\n")
+    (filtered / "Linked dir").symlink_to(elsewhere)
     return [
         (str(projects), "projects", []),
         (str(root / "claude" / "history.jsonl"), "history.jsonl", []),
         (str(root / "claude" / "todos"), "todos", []),
-        (str(desktop), "claude-desktop", filters),
+        (str(desktop), "claude-desktop", desktop_filters),
+        (str(filtered), "filtered", ["--exclude=/Cache", "--exclude=/Linked*"]),
     ]
 
 
@@ -119,7 +121,7 @@ def test_plan_shapes():
         )
         case(
             "an excluded symlinked directory gets no separate job",
-            not any("Local Storage" in d for d in by_dest),
+            not any("Linked dir" in d for d in by_dest),
             list(by_dest),
         )
         case(
@@ -194,33 +196,40 @@ def test_real_rsync_layout():
             "desktop config copied",
             (desk / "claude_desktop_config.json").exists(),
         )
-        left_out = [
+        missing = [
             n
             for n in (
-                "Code Cache",
-                "claude-code",
+                "Code Cache/js/x",
+                "claude-code/2.1.325/claude",
                 "config.json",
                 "Cookies",
-                "Cookies-journal",
-                "Local Storage",
+                "Local Storage/leveldb",
             )
-            if (desk / n).exists() or (desk / n).is_symlink()
+            if not (desk / n).is_file()
         ]
         case(
-            "desktop caches, binaries and credentials left out", not left_out, left_out
+            "desktop caches, binaries and credentials are backed up too",
+            not missing,
+            missing,
+        )
+        filt = dest / "filtered"
+        case(
+            "a top-level exclude leaves the entry out",
+            not (filt / "Cache").exists(),
         )
         case(
-            "excluded names below the top level are kept",
-            (desk / "scratch-workspaces/Cache/keep").exists()
-            and (desk / "scratch-workspaces/config.json").exists(),
+            "an excluded name below the top level is kept",
+            (filt / "sub/Cache/keep").exists(),
+        )
+        case(
+            "an excluded symlinked directory is not sent",
+            not (filt / "Linked dir").exists()
+            and not (filt / "Linked dir").is_symlink(),
         )
 
     case(
-        "the real SOURCES include Claude Desktop with its excludes",
-        any(
-            name == "claude-desktop" and "--exclude=/config.json" in filters
-            for _src, name, filters in csb.SOURCES
-        ),
+        "the real SOURCES send Claude Desktop unfiltered",
+        [f for _s, n, f in csb.SOURCES if n == "claude-desktop"] == [[]],
     )
 
 

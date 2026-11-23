@@ -17,10 +17,12 @@ sessions and already land in ~/.claude/projects. ~/.config/Claude holds what
 the app adds on top: the session index (claude-code-sessions/: titles, cwd,
 cliSessionId, starred/archived), Cowork state (local-agent-mode-sessions/),
 scratch workspaces, git-shadow refs, claude_desktop_config.json (MCP servers,
-preferences) and logs. DESKTOP_EXCLUDES leaves out caches, the bundled Claude
-Code binaries (~350 MB per version) and the Chromium login/browser state
-(Cookies, config.json's oauth:tokenCache, Local Storage, IndexedDB, ...). On big-storage itself this is
-a local copy; everywhere else it is rsync over ssh using the dedicated key
+preferences) and logs. It is sent whole, deliberately including login state
+(config.json's oauth:tokenCache, Cookies, Local Storage, ...), caches and the
+bundled Claude Code binaries: backing up too much is preferred to missing
+something, and the destination is as private as the source.
+
+On big-storage itself this is a local copy; everywhere else it is rsync over ssh using the dedicated key
 ~/.ssh/keys/claude-sessions-backup, which big-storage's authorized_keys pins
 with rrsync to that one directory (so a leaked key can only touch its own
 machine's backup). Run hourly by claude-sessions-backup.timer.
@@ -67,66 +69,18 @@ LABELS = {
     "tim-yoga": "tim-yoga.welland.mithis.com",
 }
 
-# Top-level entries of ~/.config/Claude not worth (or not safe) to back up.
-# An exclude list rather than an include list so that new state the app starts
-# keeping is picked up without anyone noticing it is missing.
-DESKTOP_EXCLUDES = [
-    # Regenerable caches and crash/telemetry spool.
-    "/Cache",
-    "/Code Cache",
-    "/GPUCache",
-    "/GPUPersistentCache",
-    "/DawnGraphiteCache",
-    "/DawnWebGPUCache",
-    "/Shared Dictionary",
-    "/Dictionaries",
-    "/Crashpad",
-    "/sentry",
-    "/fcache",
-    "/blob_storage",
-    "/ca-bundle.pem",
-    "/DIPS*",
-    "/declarative_performance_observer.db*",
-    "/Singleton*",
-    # Bundled Claude Code CLI binaries, re-downloaded by the app.
-    "/claude-code",
-    # Login and browser session state: credentials, not history.
-    "/config.json",
-    "/Cookies*",
-    "/Local State",
-    "/Local Storage",
-    "/Session Storage",
-    "/IndexedDB",
-    "/WebStorage",
-    "/Partitions",
-    "/Network Persistent State",
-    "/TransportSecurity",
-    "/Trust Tokens*",
-    # Token store of Desktop's SSH-remote feature (empty until it is used).
-    "/ssh-remote-server-state.json",
-    # Standard Chromium credential/session stores this app version does not
-    # create yet; listed so a future Electron upgrade cannot start sending them.
-    "/Network",
-    "/Login Data*",
-    "/Web Data*",
-    "/Service Worker",
-    "/SharedStorage*",
-    "/Sessions",
-]
-
 # (source, name under claude-sessions/, extra rsync filter options). Whether a
 # source is a directory or a file is decided when it is looked at; see
-# plan_jobs() for how each is sent.
+# plan_jobs() for how each is sent. Filters are for excluding top-level
+# entries (--exclude=/name); none is used now, by choice: an exclude that
+# turns out to have covered something valuable is found only when it is
+# needed, so everything is sent, credentials and caches included.
 SOURCES = [
     ("~/.claude/projects", "projects", []),
     ("~/.claude/history.jsonl", "history.jsonl", []),
     ("~/.claude/todos", "todos", []),
     ("~/.config/superpowers/conversation-archive", "conversation-archive", []),
-    (
-        "~/.config/Claude",
-        "claude-desktop",
-        [f"--exclude={p}" for p in DESKTOP_EXCLUDES],
-    ),
+    ("~/.config/Claude", "claude-desktop", []),
 ]
 
 RSYNC_OPTS = [
