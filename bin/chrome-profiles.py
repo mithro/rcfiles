@@ -69,10 +69,34 @@ Where each fact comes from:
                no profile on this machine has that account's claude.ai data.
   signed in    `tokenScope` present and no `lastAuthFailureReason`. This is
                the extension's last recorded state, not a live check.
+  pw store     which key encrypted the directory's cookies, saved passwords
+               and sign-in tokens, read from the three-byte tag that starts
+               every encrypted value in each profile's Cookies, Login Data and
+               Web Data (SQLite, opened immutable: no lock, no side files):
+                 basic    v10, the key built into Chrome (--password-store=basic,
+                          or no keyring answered)
+                 keyring  v11, a key kept in the desktop keyring (Secret
+                          Service / gnome-libsecret, or KWallet)
+                 portal   v12, a key from the desktop portal's secret
+                 MIXED    more than one of these, with counts
+                 ?        no encrypted value yet, or none readable
+               Directories of different kinds cannot exchange profiles
+               without losing logins. A running browser's --password-store=
+               flag is added when it differs ("BUT flag ..." when it asks for
+               another store than the data is in). Only counts are reported.
 
 JSON shape:
   {"user_data_dirs": [{"user_data_dir": str,
-                       "running": null | {"pid", "exe", "display", "cdp_port"},
+                       "running": null | {"pid", "exe", "password_store",
+                                          "display", "cdp_port"},
+                       "password_store": {
+                           "flag": null | str,       --password-store= value
+                           "on_disk": null | "basic" | "keyring" | "portal"
+                                      | "mixed",
+                           "values": {"basic": int, "keyring": int,
+                                      "portal": int, "other": int},
+                           "unreadable": [{"file": str, "error": str}],
+                           "disagreement": null | str},
                        "profiles": [{"dir", "name", "exists", "chrome_signin",
                                      "sync", "web_accounts", "windows_open",
                                      "claude_extension": {...}}]}],
@@ -99,9 +123,11 @@ import glob
 import json
 import os
 import re
+import sqlite3
 import struct
 import sys
 import unicodedata
+import urllib.parse
 from collections import Counter
 
 EXTENSION_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"  # Claude in Chrome (Web Store)
@@ -464,6 +490,7 @@ def running_browsers(proc_root="/proc"):
         found[udd] = {
             "pid": pid,
             "exe": exe,
+            "password_store": password_store_flag(opts),
             # Both are reported: which one Chrome draws on depends on its ozone
             # platform choice, which a browser's command line need not show.
             # None for most real browsers, whose environment reads empty.
@@ -576,7 +603,160 @@ def describe(udd, running, errors):
                 continue
             profile["windows_open"] = bool(browser) and dirname in open_profiles
             profiles.append(profile)
-    return {"user_data_dir": udd, "running": browser, "profiles": profiles}
+    return {
+        "user_data_dir": udd,
+        "running": browser,
+        "password_store": password_store(
+            udd, [p["dir"] for p in profiles if p["exists"]], browser
+        ),
+        "profiles": profiles,
+    }
+
+
+# --- the password store: which key encrypted this directory's secrets ------------
+# Chrome on Linux encrypts cookies, saved passwords and sign-in tokens with
+# one of several keys and starts every encrypted value with a three-byte tag
+# naming the key (Chromium, components/os_crypt/async/browser/):
+#   v10  posix_key_provider.cc: a key built into Chrome, the same on every
+#        machine. Used with --password-store=basic, or when no keyring answers.
+#   v11  freedesktop_secret_key_provider.cc: a random key kept in the desktop
+#        keyring (Secret Service / gnome-libsecret, or KWallet).
+#   v12  secret_portal_key_provider.cc: a key derived from a secret handed out
+#        by the desktop portal (sandboxed browsers).
+# The tags on disk are therefore a record of what really happened, whatever
+# flag the browser was started with, and they are there when it is not running.
+
+STORE_BY_TAG = {b"v10": "basic", b"v11": "keyring", b"v12": "portal"}
+# What each --password-store= value asks for. Any other value, or no flag,
+# lets Chrome pick by desktop environment, so it predicts nothing.
+STORE_BY_FLAG = {
+    "basic": "basic",
+    "gnome-libsecret": "keyring",
+    "kwallet": "keyring",
+    "kwallet5": "keyring",
+    "kwallet6": "keyring",
+}
+# (file below a profile directory, table, column) holding encrypted values.
+ENCRYPTED_COLUMNS = [
+    ("Cookies", "cookies", "encrypted_value"),
+    ("Network/Cookies", "cookies", "encrypted_value"),
+    ("Extension Cookies", "cookies", "encrypted_value"),
+    ("Safe Browsing Cookies", "cookies", "encrypted_value"),
+    ("Login Data", "logins", "password_value"),
+    ("Login Data For Account", "logins", "password_value"),
+    ("Web Data", "token_service", "encrypted_token"),
+]
+
+
+def password_store_flag(opts):
+    """The browser's --password-store= value, or None. `opts` is from parse_cmdline()."""
+    # A space separated command line may have run a URL into the value.
+    return opts.get("--password-store", "").split(" ")[0] or None
+
+
+def value_tags(path, table, column):
+    """Counter of the stores named by the tags of the non-empty values in one column.
+
+    Values with no known tag are counted as "other"; neither they nor any
+    part of them leave this function. The database is opened immutable:
+    SQLite then takes no lock, and neither reads nor creates a -journal, -wal
+    or -shm file (plain mode=ro does create the last two for a WAL database).
+    The price is that a browser writing at this moment can make the read fail
+    or miss the newest rows, and rows still only in a -wal file are not seen.
+    """
+    uri = "file:" + urllib.parse.quote(path) + "?mode=ro&immutable=1"
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        rows = con.execute(
+            f'SELECT CAST(substr("{column}", 1, 3) AS BLOB), COUNT(*)'
+            f' FROM "{table}" WHERE length("{column}") > 0 GROUP BY 1'
+        ).fetchall()
+    finally:
+        con.close()
+    tags = Counter()
+    for tag, count in rows:
+        tags[STORE_BY_TAG.get(tag, "other")] += count
+    return tags
+
+
+def password_store(udd, profile_dirs, browser):
+    """Which store a user-data-dir's secrets were encrypted with, and what its browser was told.
+
+    flag          the running browser's --password-store= value; None when
+                  not running or started without one
+    on_disk       "basic", "keyring" or "portal" when every tagged value
+                  found names that one store, "mixed" when they name several,
+                  None when there are none (nothing is guessed)
+    values        how many values name each store, plus "other" (untagged)
+    unreadable    [{"file", "error"}] for each database that could not be read
+    disagreement  None, or why this directory needs a look: mixed data, or
+                  data from another store than the flag asks for
+    """
+    values, unreadable = Counter(), []
+    for dirname in profile_dirs:
+        for rel, table, column in ENCRYPTED_COLUMNS:
+            path = os.path.join(udd, dirname, rel)
+            try:
+                if not os.path.getsize(path):
+                    continue  # created but never written to
+                values += value_tags(path, table, column)
+            except FileNotFoundError:
+                continue
+            except (OSError, sqlite3.Error) as e:
+                unreadable.append(
+                    {
+                        "file": os.path.join(dirname, rel),
+                        "error": f"{type(e).__name__}: {e}",
+                    }
+                )
+    stores = sorted(s for s in set(STORE_BY_TAG.values()) if values[s])
+    on_disk = None if not stores else stores[0] if len(stores) == 1 else "mixed"
+    flag = browser.get("password_store") if browser else None
+    wanted = STORE_BY_FLAG.get(flag)
+    counts = ", ".join(f"{values[s]} {s}" for s in stores)
+    if on_disk == "mixed":
+        disagreement = f"values on disk are from more than one store ({counts})"
+    elif on_disk and wanted and on_disk != wanted:
+        disagreement = (
+            f"values on disk are {on_disk} but the browser is running"
+            f" with --password-store={flag}"
+        )
+    else:
+        disagreement = None
+    return {
+        "flag": flag,
+        "on_disk": on_disk,
+        "values": {
+            s: values[s] for s in [*sorted(set(STORE_BY_TAG.values())), "other"]
+        },
+        "unreadable": unreadable,
+        "disagreement": disagreement,
+    }
+
+
+def password_store_cell(store):
+    """One table cell for password_store()'s result."""
+    disk, flag = store["on_disk"], store["flag"]
+    if disk == "mixed":
+        cell = "MIXED " + " ".join(
+            f"{s} {n}" for s, n in store["values"].items() if n and s != "other"
+        )
+    else:
+        cell = disk or ("? (unreadable)" if store["unreadable"] else "?")
+    if flag and store["disagreement"] and disk != "mixed":
+        cell += f" BUT flag {flag}"
+    elif flag and flag != disk:
+        cell += f" (flag {flag})"
+    return cell
+
+
+def password_store_notes(report):
+    """A line under the tables for each directory whose password store needs a look."""
+    return [
+        f"Password store of {d['user_data_dir']}: {d['password_store']['disagreement']}."
+        for d in report["user_data_dirs"]
+        if d["password_store"]["disagreement"]
+    ]
 
 
 def describe_profile(udd, dirname, info, problem):
@@ -780,6 +960,7 @@ def rows_for(report, web_logins):
         "enabled",
         "signed in",
         "claude account",
+        "pw store",
     ]
     if web_logins:
         header.append("web logins")
@@ -824,6 +1005,7 @@ def rows_for(report, web_logins):
                 if e["signed_in"]
                 else f"no ({e['auth_failure'] or 'no token'})",
                 "" if not uuid else email or f"? ({uuid[:8]})",
+                password_store_cell(d["password_store"]),
             ]
             if web_logins:
                 row.append(", ".join(p["web_accounts"]) or "-")
@@ -855,6 +1037,7 @@ def width(cell):
 
 
 MARKDOWN = re.compile(r"([\\|`*<])")  # what could start a column, code or markup
+PER_DIR_COLUMNS = {"user-data-dir", "running", "pw store"}
 
 
 def print_table(header, groups):
@@ -880,8 +1063,12 @@ def print_table(header, groups):
     for group in groups:
         rule("├", "┼", "┤")
         for n, row in enumerate(group):
-            # Name the directory, and its one browser process, once per group.
-            line(row if n == 0 else ["", *row[1:3], "", *row[4:]])
+            # Name the directory, and what is one per directory, once per group.
+            line(
+                row
+                if n == 0
+                else ["" if h in PER_DIR_COLUMNS else c for h, c in zip(header, row)]
+            )
     rule("└", "┴", "┘")
 
 
@@ -964,6 +1151,7 @@ def main():
         notes.append(
             f"{GUESS} before a Claude account: matched from claude.ai site data, a best guess."
         )
+    notes += password_store_notes(report)
     for e in report["errors"]:
         where = f"{e['user_data_dir']}: " if e["user_data_dir"] else ""
         notes.append(f"Could not read {where}{e['error']}")

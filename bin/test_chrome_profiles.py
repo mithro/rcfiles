@@ -277,7 +277,7 @@ def test_hostile():
                 for line in markdown.split("\n\n")[0].splitlines()
                 if "break" in line
             ],
-            [(13, True)],
+            [(14, True)],
         )
 
     with fake_home() as home:
@@ -633,7 +633,7 @@ def test_report():
         check(
             "markdown: a header, a rule and one line per existing profile",
             [line.count("|") for line in markdown.split("\n\n")[0].splitlines()],
-            [12]
+            [13]
             * (
                 2
                 + sum(
