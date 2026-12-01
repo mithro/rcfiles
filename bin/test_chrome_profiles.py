@@ -437,6 +437,22 @@ def test_hostile():
         (got, [p.split(": ")[0] for p in problems], "listed twice" in problems[0]),
         ({b"a": b"v"}, [os.path.basename(tmp) + "/000004.ldb"], True),
     )
+    # A file that is listed and cannot be opened (root opens anything).
+    locked = os.path.join(tmp, "000010.ldb")
+    write(locked, b"x")
+    os.chmod(locked, 0)
+    problems = []
+    try:
+        cp.leveldb_dict(tmp, problems, "db")
+    finally:
+        os.remove(locked)
+    check(
+        "leveldb: a file that cannot be opened is a problem naming it, without its path",
+        [p for p in problems if "000010" in p] if os.geteuid() else "skipped as root",
+        ["db/000010.ldb: PermissionError: Permission denied"]
+        if os.geteuid()
+        else "skipped as root",
+    )
     problems = []
     check(
         "leveldb: a directory that cannot be listed is a problem, not an exception",
@@ -1339,6 +1355,15 @@ def test_password_store_hostile():
         empty = os.path.join(config, "fresh", "Default", "Login Data")
         write(empty, b"")
         write(empty + "-wal", b"\0" * 32)  # stands in for a first transaction
+        # Beside a database that is all there: an empty -wal (SQLite leaves
+        # one after a truncating checkpoint) and a directory of that name.
+        # Neither holds anything unread.
+        tokens = os.path.join(config, "fresh", "Default", "Web Data")
+        secrets_db(tokens, "token_service", "encrypted_token", [b"v11" + CIPHERTEXT])
+        write(tokens + "-wal", b"")
+        account = os.path.join(config, "fresh", "Default", "Login Data For Account")
+        secrets_db(account, "logins", "password_value", [b"v11" + CIPHERTEXT])
+        os.makedirs(account + "-wal")
         for name in ("nocolumn", "slow", "fresh"):
             write(os.path.join(config, name, "Local State"), {"os_crypt": {}})
             write(os.path.join(config, name, "Default", "Preferences"), {})
@@ -1372,7 +1397,7 @@ def test_password_store_hostile():
             (
                 True,
                 0,
-                None,
+                "keyring",
                 ["Default/Cookies", "Default/Login Data"],
                 [("Default/Cookies", True, True)],
             ),
@@ -1453,6 +1478,8 @@ def test_singleton_lock():
     # The headless shell takes no lock: for it, none is normal.
     directory("shell")
     browser("350", "shell", exe="/opt/cft/chrome-headless-shell")
+    directory("shell2")  # the same binary as a Chromium build names it
+    browser("360", "shell2", exe="/opt/chromium/headless_shell")
     process("400", "/usr/bin/python3", "python3\0")
     # A browser in its own pid namespace names its inner pid in the lock.
     browser("500", "sandboxed", "NSpid:\t500\t2\n")
@@ -1647,7 +1674,7 @@ def test_singleton_lock():
     check(
         "lock: every lock is still there, unchanged, after all three outputs",
         (snapshot() == before, len(before), len(states)),
-        (True, 19, 22),
+        (True, 19, 23),
     )
     check(
         "lock: json has a singleton_lock per user-data-dir",
@@ -1664,6 +1691,7 @@ def test_singleton_lock():
                 "otherhost": "other_host",
                 "nolock": "missing",
                 "shell": "none",
+                "shell2": "none",
                 "mismatch": "mismatch",
                 "sandboxed": "live",
                 "held": "held",

@@ -92,9 +92,10 @@ Where each fact comes from:
                without losing logins. A running browser's --password-store=
                flag is added when it differs ("BUT flag ..." when it asks for
                another store than the data is in). Only counts are reported.
-               A database that a running browser has in WAL mode keeps its
-               newest writes in a -wal file, which is not read; those are
-               listed in "wal_unread" and noted under the table.
+               A non-empty -wal file beside a database (a browser has it
+               open in WAL mode, or left it behind in a crash) may hold newer
+               values and is not read; such databases are listed in
+               "wal_unread" and noted under the table.
 
 JSON shape:
   {"user_data_dirs": [{"user_data_dir": str,
@@ -169,8 +170,9 @@ EXTENSION_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"  # Claude in Chrome (Web Store
 
 # The old headless mode as its own binary. It takes no SingletonLock (seen
 # with Chrome for Testing's chrome-headless-shell 1248: a fresh directory gets
-# Default/ and DevToolsActivePort only), unlike `chrome --headless`, which is
-# the full browser and does.
+# Default/ and DevToolsActivePort only). `chrome --headless=new` of a current
+# Chrome is the full browser and does take one; older Chrome's headless mode
+# inside the chrome binary was not looked at.
 HEADLESS_SHELL_EXES = {"chrome-headless-shell", "headless_shell"}
 BROWSER_EXES = {"chrome", "chromium", "chromium-browser"} | HEADLESS_SHELL_EXES
 # Where a browser keeps its profiles when started without --user-data-dir:
@@ -354,6 +356,8 @@ def leveldb_entries(directory, problems, label=None):
                 raise ValueError("too large to be a LevelDB file; skipped")
             with open(path, "rb") as f:
                 yield from reader(f.read())
+        except FileNotFoundError:
+            continue  # compacted away since the directory was listed
         except OSError as e:
             problems.append(f"{label}/{name}: {type(e).__name__}: {e.strerror or e}")
         except (ValueError, IndexError, struct.error) as e:
@@ -773,10 +777,11 @@ def password_store(udd, profile_dirs, browser):
     values        how many values name each store, plus "other" (untagged)
     unreadable    [{"file", "error"}] for each database that could not be
                   read; describe() also lists these in the report's "errors"
-    wal_unread    the databases that had a non-empty -wal file beside them:
-                  a browser has them open in WAL mode and its newest writes
-                  are only in that file, which is never read (see
-                  value_tags()), so the counts may miss values
+    wal_unread    the databases that had a non-empty -wal file beside them.
+                  A browser that has a database open in WAL mode keeps its
+                  newest writes there, and a crash leaves one behind. It is
+                  never read (see value_tags()), so the counts may miss
+                  values; whether they do cannot be told without reading it
     disagreement  None, or why this directory needs a look: mixed data, or
                   data from another store than the flag asks for
     """
@@ -788,7 +793,8 @@ def password_store(udd, profile_dirs, browser):
             try:
                 size = os.path.getsize(path)
                 try:
-                    wal = os.path.getsize(path + "-wal") > 0
+                    wal_stat = os.stat(path + "-wal")
+                    wal = stat.S_ISREG(wal_stat.st_mode) and wal_stat.st_size > 0
                 except OSError:
                     pass  # no such file: the usual case
                 if wal:
@@ -804,8 +810,8 @@ def password_store(udd, profile_dirs, browser):
                 if wal:
                     # Typically "no such table": it is in the -wal file so far.
                     error += (
-                        " (a browser has it open with a -wal file, which holds"
-                        " its newest writes and is not read)"
+                        " (there is a non-empty -wal file beside it, which is"
+                        " not read: a browser's newest writes are only there)"
                     )
                 unreadable.append({"file": os.path.join(dirname, rel), "error": error})
     stores = sorted(s for s in set(STORE_BY_TAG.values()) if values[s])
@@ -862,8 +868,8 @@ def password_store_notes(report):
         if store["wal_unread"]:
             notes.append(
                 f"Password store of {d['user_data_dir']}: {len(store['wal_unread'])}"
-                " database(s) are open in a browser with a -wal file, which is not"
-                " read, so its newest values are not counted (see --json)."
+                " database(s) have a non-empty -wal file beside them, which is not"
+                " read: the newest values may be missing from the counts (see --json)."
             )
     return notes
 
