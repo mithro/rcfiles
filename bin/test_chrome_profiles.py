@@ -18,6 +18,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -787,6 +788,305 @@ def test_report():
                 os.environ[k] = v
 
 
+CIPHERTEXT = b"CIPHERTEXT-SENTINEL"  # stands in for every encrypted value
+PLAINTEXT = b"hunter2-SENTINEL"  # an untagged value: its start is no tag
+
+
+def secrets_db(path, table, column, values, wal=False):
+    """A SQLite database as Chrome lays it out, cut down to the columns that matter.
+
+    Returns the connection when `wal`, to be kept open so that the -wal and
+    -shm files stay. The rows are committed in rollback-journal mode first,
+    because only the main file is read back; one more row then goes to the
+    -wal file, and reaches the main file when the connection is closed.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, {column} BLOB)")
+    con.executemany(
+        f"INSERT INTO {table} ({column}) VALUES (?)", [(v,) for v in values]
+    )
+    con.commit()
+    if not wal:
+        con.close()
+        return None
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute(f"INSERT INTO {table} ({column}) VALUES (?)", (values[0],))
+    con.commit()
+    return con
+
+
+def cookies(path, *tags, **kw):
+    return secrets_db(
+        path, "cookies", "encrypted_value", [t + CIPHERTEXT for t in tags], **kw
+    )
+
+
+def logins(path, *tags):
+    secrets_db(path, "logins", "password_value", [t + CIPHERTEXT for t in tags])
+
+
+def snapshot(root):
+    """{path: (size, mtime, inode)} of everything below `root`."""
+    out = {}
+    for parent, dirs, files in os.walk(root):
+        for name in dirs + files:
+            st = os.lstat(os.path.join(parent, name))
+            out[os.path.join(parent, name)] = (st.st_size, st.st_mtime_ns, st.st_ino)
+    return out
+
+
+def test_password_store():
+    check(
+        "password store: flag from a NUL separated and a space separated command line",
+        [
+            cp.password_store_flag(cp.parse_cmdline(raw)[1])
+            for raw in (
+                "/opt/x/chrome\0--password-store=gnome-libsecret\0about:blank\0",
+                "/opt/x/chrome --password-store=basic https://example.invalid/ --x=y",
+                "/opt/x/chrome\0--user-data-dir=/a/b\0",
+            )
+        ],
+        ["gnome-libsecret", "basic", None],
+    )
+    home = tempfile.mkdtemp(dir=TMP)
+    config, proc = os.path.join(home, ".config"), os.path.join(home, "proc")
+    saved = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME")}
+    os.environ["HOME"] = home
+    os.environ.pop("XDG_CONFIG_HOME", None)
+    writers = []
+    try:
+
+        def udd(name, *profiles, flag=None, pid=None):
+            path = os.path.join(config, name)
+            user_data_dir(path, {p: ({"name": p}, {}) for p in profiles or ["Default"]})
+            if pid:
+                os.makedirs(os.path.join(proc, pid))
+                os.symlink("/opt/google/chrome/chrome", os.path.join(proc, pid, "exe"))
+                write(
+                    os.path.join(proc, pid, "cmdline"),
+                    f"/opt/google/chrome/chrome --user-data-dir={path}"
+                    + (f" --password-store={flag}" if flag else "")
+                    + " https://example.invalid/",
+                )
+                write(os.path.join(proc, pid, "environ"), f"HOME={home}\0")
+            return path
+
+        path = udd("basic", flag="basic", pid="10")
+        cookies(os.path.join(path, "Default", "Cookies"), b"v10", b"v10")
+        path = udd("keyring", "Default", "Profile 1")
+        cookies(os.path.join(path, "Default", "Network", "Cookies"), b"v11")
+        logins(os.path.join(path, "Profile 1", "Login Data"), b"v11", b"v11")
+        secrets_db(
+            os.path.join(path, "Profile 1", "Web Data"),
+            "token_service",
+            "encrypted_token",
+            [b"v11" + CIPHERTEXT],
+        )
+        path = udd("mixed")
+        cookies(os.path.join(path, "Default", "Cookies"), b"v10")
+        logins(os.path.join(path, "Default", "Login Data For Account"), b"v11", b"v11")
+        path = udd("wrong-flag", flag="basic", pid="20")
+        cookies(os.path.join(path, "Default", "Extension Cookies"), b"v11")
+        path = udd("flag-only", flag="gnome-libsecret", pid="30")
+        path = udd("running-no-flag", pid="40")
+        cookies(os.path.join(path, "Default", "Safe Browsing Cookies"), b"v12")
+        # No tagged value anywhere: no databases at all, then an empty file,
+        # a table of empty values and an untagged value.
+        udd("no-files")
+        path = udd("no-data")
+        write(os.path.join(path, "Default", "Cookies"), b"")
+        secrets_db(
+            os.path.join(path, "Default", "Extension Cookies"),
+            "cookies",
+            "encrypted_value",
+            [b"", None],
+        )
+        secrets_db(
+            os.path.join(path, "Default", "Login Data"),
+            "logins",
+            "password_value",
+            [PLAINTEXT],
+        )
+        # Not a database, and a database without the table.
+        path = udd("corrupt")
+        write(os.path.join(path, "Default", "Cookies"), b"not a database " * 300)
+        secrets_db(os.path.join(path, "Default", "Login Data"), "other", "x", [b"v10"])
+        path = udd("corrupt-in-part", "Default", "Profile 1")
+        write(os.path.join(path, "Default", "Cookies"), b"not a database " * 300)
+        cookies(os.path.join(path, "Profile 1", "Cookies"), b"v10")
+        # A WAL database: once with its side files and a writer holding it
+        # open, once left without them (opening that one read-only, but not
+        # immutable, would make SQLite create them).
+        path = udd("wal", "Default", "Profile 1")
+        writers.append(
+            cookies(os.path.join(path, "Default", "Cookies"), b"v11", wal=True)
+        )
+        cookies(os.path.join(path, "Profile 1", "Cookies"), b"v11", wal=True).close()
+        check(
+            "password store: fixture has one WAL database with side files, one without",
+            sorted(
+                os.path.relpath(p, path)
+                for p in snapshot(path)
+                if "Cookies" in os.path.basename(p)
+            ),
+            [
+                "Default/Cookies",
+                "Default/Cookies-shm",
+                "Default/Cookies-wal",
+                "Profile 1/Cookies",
+            ],
+        )
+
+        def run(*argv):
+            text = io.StringIO()
+            with contextlib.redirect_stdout(text):
+                sys.argv = ["chrome-profiles.py", *argv]
+                cp.main()
+            return text.getvalue()
+
+        running = cp.running_browsers(proc)
+        before = snapshot(config)
+        real_running, cp.running_browsers = cp.running_browsers, lambda: running
+        try:
+            report = cp.collect()
+            table, markdown, as_json = run(), run("--format", "markdown"), run("--json")
+        finally:
+            cp.running_browsers = real_running
+        after = snapshot(config)
+        stores = {
+            os.path.basename(d["user_data_dir"]): d.get("password_store") or {}
+            for d in report["user_data_dirs"]
+        }
+        check(
+            "password store: nothing in any profile created, changed or removed",
+            (len(stores), stores["wal"].get("on_disk"), after == before),
+            (11, "keyring", True),
+        )
+        check(
+            "password store: the running browser's flag",
+            {os.path.basename(u): b.get("password_store") for u, b in running.items()},
+            {
+                "basic": "basic",
+                "wrong-flag": "basic",
+                "flag-only": "gnome-libsecret",
+                "running-no-flag": None,
+            },
+        )
+        check(
+            "password store: flag, store on disk and value counts",
+            {
+                name: (
+                    s.get("flag"),
+                    s.get("on_disk"),
+                    [n for n in s.get("values", {}).values()],
+                )
+                for name, s in stores.items()
+            },
+            {  # counts: basic, keyring, portal, other
+                "basic": ("basic", "basic", [2, 0, 0, 0]),
+                "keyring": (None, "keyring", [0, 4, 0, 0]),
+                "mixed": (None, "mixed", [1, 2, 0, 0]),
+                "wrong-flag": ("basic", "keyring", [0, 1, 0, 0]),
+                "flag-only": ("gnome-libsecret", None, [0, 0, 0, 0]),
+                "running-no-flag": (None, "portal", [0, 0, 1, 0]),
+                "no-files": (None, None, [0, 0, 0, 0]),
+                "no-data": (None, None, [0, 0, 0, 1]),
+                "corrupt": (None, None, [0, 0, 0, 0]),
+                "corrupt-in-part": (None, "basic", [1, 0, 0, 0]),
+                # 1 of the open database's 2 (the other is in its -wal) + 2
+                "wal": (None, "keyring", [0, 3, 0, 0]),
+            },
+        )
+        check(
+            "password store: value counts are named in the JSON",
+            list(stores["basic"].get("values", {})),
+            ["basic", "keyring", "portal", "other"],
+        )
+        check(
+            "password store: only mixed data and a contradicted flag disagree",
+            sorted(name for name, s in stores.items() if s.get("disagreement")),
+            ["mixed", "wrong-flag"],
+        )
+        check(
+            "password store: a corrupt database is named, and costs neither the directory nor the report",
+            (
+                {
+                    name: [u["file"] for u in s.get("unreadable", [])]
+                    for name, s in stores.items()
+                    if s.get("unreadable")
+                },
+                report["errors"],
+            ),
+            (
+                {
+                    "corrupt": ["Default/Cookies", "Default/Login Data"],
+                    "corrupt-in-part": ["Default/Cookies"],
+                },
+                [],
+            ),
+        )
+        header, groups, _ = cp.rows_for(report, False)
+        column = header.index("pw store") if "pw store" in header else 0
+        check(
+            "password store: table cells",
+            {os.path.basename(g[0][0]): g[0][column] for g in groups},
+            {
+                "basic": "basic",
+                "keyring": "keyring",
+                "mixed": "MIXED basic 1 keyring 2",
+                "wrong-flag": "keyring BUT flag basic",
+                "flag-only": "? (flag gnome-libsecret)",
+                "running-no-flag": "portal",
+                "no-files": "?",
+                "no-data": "?",
+                "corrupt": "? (unreadable)",
+                "corrupt-in-part": "basic",
+                "wal": "keyring",
+            },
+        )
+        lines = table.split("\n\n")[0].splitlines()
+        check(
+            "password store: boxed table names a directory's store once, and stays aligned",
+            (
+                [line.count("keyring") for line in lines if "Profile 1" in line][:1],
+                len({cp.width(line) for line in lines}),
+            ),
+            ([0], 1),
+        )
+        check(
+            "password store: disagreements are noted under the table and the Markdown",
+            [
+                sorted(
+                    line.split(":")[0].replace(config + os.sep, "")
+                    for line in text.split("\n\n", 1)[-1].splitlines()
+                    if line.startswith("Password store of ")
+                )
+                for text in (table, markdown)
+            ],
+            [["Password store of mixed", "Password store of wrong-flag"]] * 2,
+        )
+        check(
+            "password store: JSON carries it; no value, or start of one, in any output",
+            [
+                (
+                    "pw store" in text or '"password_store": {' in text,
+                    any(s.decode() in text for s in (CIPHERTEXT, PLAINTEXT[:3])),
+                )
+                for text in (table, markdown, as_json)
+            ],
+            [(True, False)] * 3,
+        )
+    finally:
+        for con in writers:
+            con.close()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     os.makedirs(os.path.join(os.path.dirname(HERE), "tmp"), exist_ok=True)
     TMP = tempfile.mkdtemp(
@@ -797,6 +1097,7 @@ if __name__ == "__main__":
         test_leveldb()
         test_report()
         test_hostile()
+        test_password_store()
     finally:
         shutil.rmtree(TMP)
     print(f"\n{len(FAILED)} failed" if FAILED else "\nall passed")
