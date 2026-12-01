@@ -53,6 +53,14 @@ Where each fact comes from:
   windows     Local State -> profile.last_active_profiles. One browser
                process serves every profile in its directory, so this is the
                only record of which profiles have windows; written lazily.
+  lock         <user-data-dir>/SingletonLock, a symbolic link whose text is
+               "<hostname>-<pid>" of the browser that has the directory. Chrome
+               leaves it behind when it crashes. It is compared with the
+               browser found running on the directory and with /proc, and only
+               shows when something is off: in the running column and in a
+               note under the table (see "singleton_lock" below for the
+               states). A lock from another hostname cannot be judged. This
+               tool never changes a lock.
   claude ext   <profile>/Preferences (or Secure Preferences)
                -> extensions.settings.<extension id>; version from its manifest
   enabled      the same entry: an empty `disable_reasons` list means enabled
@@ -97,6 +105,8 @@ JSON shape:
                                       "portal": int, "other": int},
                            "unreadable": [{"file": str, "error": str}],
                            "disagreement": null | str},
+                       "singleton_lock": {"state", "target", "hostname", "pid",
+                                          "pid_alive", "detail"},
                        "profiles": [{"dir", "name", "exists", "chrome_signin",
                                      "sync", "web_accounts", "windows_open",
                                      "claude_extension": {...}}]}],
@@ -116,6 +126,21 @@ the email lookup.
 
 Profiles listed in Local State whose directory is gone have "exists": false;
 the tables leave them out and say how many were skipped.
+"singleton_lock" is the directory's SingletonLock: "target" is the link's text
+and "hostname" and "pid" its two halves (null when there is no link, or it does
+not parse); "pid_alive" is whether that pid exists here (null when not judged);
+"detail" is a sentence for a person, null when all is normal. "state" is one of
+  "none"        no lock and no browser
+  "live"        names this host and the browser running on the directory
+  "held"        names this host and a running process that has files open in
+                the directory, but was not recognised as its browser
+  "stale"       names this host and a pid that is not running, or is running
+                but is not using this directory (pids are reused)
+  "other_host"  names another hostname; cannot be judged from this machine
+  "missing"     a browser is running on the directory but there is no lock
+  "mismatch"    a browser is running on the directory, lock names another pid
+  "malformed"   not a symbolic link, or its text is not <hostname>-<pid>
+  "unreadable"  could not be read
 """
 
 import argparse
@@ -123,7 +148,9 @@ import glob
 import json
 import os
 import re
+import socket
 import sqlite3
+import stat
 import struct
 import sys
 import unicodedata
@@ -795,6 +822,166 @@ def describe_profile(udd, dirname, info, problem):
     }
 
 
+# --- the SingletonLock ---------------------------------------------------------
+# Chrome marks a user-data-dir as in use with a symbolic link in it named
+# SingletonLock, whose target is not a path but the text "<hostname>-<pid>" of
+# the browser process (ProcessSingleton::Create in Chromium's
+# chrome/browser/process_singleton_posix.cc). Chrome removes it on a clean exit;
+# a crash leaves it behind. This only ever reads it.
+
+
+def open_files(proc):
+    """What each file descriptor of the process at /proc/<pid> `proc` is open on."""
+    for fd in glob.glob(os.path.join(glob.escape(proc), "fd", "*")):
+        try:
+            yield os.readlink(fd)
+        except OSError:
+            continue  # closed underfoot, or not ours to read
+
+
+def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
+    """What `udd`/SingletonLock says, judged against `browser`, the entry
+    running_browsers() has for this directory (None: no browser found on it).
+
+    state      "none"        no lock and no browser
+               "live"        names this host and the browser on the directory
+               "held"        names this host and a running process that has
+                             files open in the directory, but which was not
+                             recognised as its browser (a Chromium-based
+                             browser under another name, say)
+               "stale"       names this host and a pid that is not running, or
+                             is running but is not using this directory (pids
+                             are reused); no browser on the directory
+               "other_host"  names another hostname, so its pid means nothing
+                             here: a shared or copied home directory, or a
+                             browser in a container with its own hostname
+               "missing"     a browser is running on the directory, no lock
+               "mismatch"    a browser is running on the directory, and the
+                             lock names this host but some other pid
+               "malformed"   not a symbolic link, or not <hostname>-<pid>
+               "unreadable"  could not be read
+    target     the link's text, None when there is no link to read
+    hostname, pid  parsed from it (None when it does not parse)
+    pid_alive  whether that pid exists under `proc_root`; None when not judged
+    detail     one sentence for a person, None for "none" and "live"
+    """
+    out = dict.fromkeys(("state", "target", "hostname", "pid", "pid_alive", "detail"))
+
+    def result(state, detail=None, **more):
+        return {**out, "state": state, "detail": detail, **more}
+
+    path = os.path.join(udd, "SingletonLock")
+    try:
+        if not stat.S_ISLNK(os.lstat(path).st_mode):
+            return result("malformed", "it is not a symbolic link")
+        target = os.readlink(path)
+    except FileNotFoundError:
+        if browser:
+            return result(
+                "missing", f"browser pid {browser['pid']} is running without one"
+            )
+        return result("none")
+    except OSError as e:
+        return result("unreadable", f"{type(e).__name__}: {e.strerror or e}")
+    # A link target is bytes; keep whatever is in it printable.
+    out["target"] = target = os.fsencode(target).decode("utf-8", "replace")
+    # Chrome splits at the last "-" as well: hostnames contain hyphens.
+    host, _, pid = target.rpartition("-")
+    if not (host and pid.isascii() and pid.isdigit() and int(pid)):
+        return result("malformed", f"{target!r} is not <hostname>-<pid>")
+    pid = int(pid)
+    out.update(hostname=host, pid=pid)
+    if host != (hostname or socket.gethostname()):
+        return result(
+            "other_host",
+            f"it names {target}, a process on another host, so whether it is "
+            "still running cannot be told from here",
+        )
+    # A browser in its own pid namespace (flatpak) writes the pid it has in
+    # there. The kernel lists a process's pid in every namespace, outermost
+    # first, so the lock may name any of them.
+    pids = set()
+    if browser:
+        pids.add(browser["pid"])
+        try:
+            with open(os.path.join(proc_root, str(browser["pid"]), "status")) as f:
+                for line in f:
+                    if line.startswith("NSpid:"):
+                        pids |= {int(p) for p in line.split()[1:]}
+        except (OSError, ValueError):
+            pass  # exited, or not ours to read
+    if pid in pids:
+        return result("live", pid_alive=True)
+    holder = os.path.join(proc_root, str(pid))
+    alive = os.path.lexists(holder)
+    if not alive:
+        what = f"pid {pid} is not running"
+    else:
+        try:
+            exe = os.readlink(holder + "/exe")
+        except OSError:
+            exe = "another process"
+        # running_browsers() knows a browser by its executable's name and has
+        # to work out its directory. Before calling a running pid's lock stale,
+        # ask the kernel whether that process has this directory in use.
+        # A child (--type=) of some browser is never the holder.
+        try:
+            with open(holder + "/cmdline", "rb") as f:
+                in_use = parse_cmdline(f.read().decode("utf-8", "replace"))[0]
+        except (OSError, ValueError):
+            in_use = False  # exited, or not ours to read
+        if in_use and any(f.startswith(udd + os.sep) for f in open_files(holder)):
+            return result(
+                "held",
+                f"it names {target}, and pid {pid} ({exe}) has files open in "
+                "this directory but was not recognised as its browser",
+                pid_alive=True,
+            )
+        what = f"pid {pid} is {exe}, which is not using this directory"
+    if browser:
+        return result(
+            "mismatch",
+            f"it names {target}, but the browser on this directory is pid "
+            f"{browser['pid']} and {what}",
+            pid_alive=alive,
+        )
+    return result("stale", f"it names {target}, and {what}", pid_alive=alive)
+
+
+# What the running column says about a lock; nothing for "none" and "live".
+LOCK_FLAGS = {
+    "held": "lock held",
+    "stale": "STALE LOCK",
+    "other_host": "lock: other host",
+    "missing": "NO LOCK",
+    "mismatch": "LOCK MISMATCH",
+    "malformed": "lock malformed",
+    "unreadable": "lock unreadable",
+}
+LOCK_NOTES = {
+    "held": "SingletonLock is held: {detail}.",
+    "stale": "SingletonLock is stale: {detail}.",
+    "other_host": "SingletonLock is from another host: {detail}.",
+    "missing": "no SingletonLock: {detail}.",
+    "mismatch": "SingletonLock does not match the running browser: {detail}.",
+    "malformed": "SingletonLock is malformed: {detail}.",
+    "unreadable": "SingletonLock could not be read: {detail}.",
+}
+
+
+def lock_notes(report):
+    """One line for each user-data-dir whose lock is anything but normal."""
+    notes = []
+    for d in report["user_data_dirs"]:
+        lock = d.get("singleton_lock") or {}
+        if lock.get("state") in LOCK_NOTES:
+            udd = d["user_data_dir"]
+            if udd == home() or udd.startswith(home() + os.sep):
+                udd = "~" + udd[len(home()) :]
+            notes.append(f"{udd}: " + LOCK_NOTES[lock["state"]].format(**lock))
+    return notes
+
+
 # --- the Claude in Chrome extension ------------------------------------------
 
 
@@ -908,6 +1095,8 @@ def collect(cache=False, scan=()):
         # directory this cannot make sense of must not cost the whole report.
         try:
             d = describe(udd, running, errors)
+            if d:
+                d["singleton_lock"] = singleton_lock(udd, running.get(udd))
         except Exception as e:  # noqa: BLE001
             errors.append({"user_data_dir": udd, "error": f"{type(e).__name__}: {e}"})
             continue
@@ -972,6 +1161,9 @@ def rows_for(report, web_logins):
             if b
             else "no"
         )
+        flag = LOCK_FLAGS.get((d.get("singleton_lock") or {}).get("state"))
+        if flag:
+            run += f", {flag}"
         udd = d["user_data_dir"]
         if udd == home() or udd.startswith(home() + os.sep):
             udd = "~" + udd[len(home()) :]
@@ -1152,6 +1344,7 @@ def main():
             f"{GUESS} before a Claude account: matched from claude.ai site data, a best guess."
         )
     notes += password_store_notes(report)
+    notes += lock_notes(report)
     for e in report["errors"]:
         where = f"{e['user_data_dir']}: " if e["user_data_dir"] else ""
         notes.append(f"Could not read {where}{e['error']}")
