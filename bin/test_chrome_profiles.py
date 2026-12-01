@@ -1081,6 +1081,11 @@ def test_password_store():
     finally:
         for con in writers:
             con.close()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 LOCK_HOST = "test-host-01"  # hyphens, as real hostnames have
