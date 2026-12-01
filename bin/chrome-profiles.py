@@ -633,7 +633,7 @@ def user_data_dirs(running, cache=False, scan=()):
     return sorted(dirs)
 
 
-def describe(udd, running, errors):
+def describe(udd, running, errors, deadline=math.inf):
     """One user-data-dir's entry in the report, or None if it is not a browser's.
 
     Whatever could not be read is appended to `errors`, one entry per file or
@@ -680,7 +680,9 @@ def describe(udd, running, errors):
                 continue
             profile["windows_open"] = bool(browser) and dirname in open_profiles
             profiles.append(profile)
-    store = password_store(udd, [p["dir"] for p in profiles if p["exists"]], browser)
+    store = password_store(
+        udd, [p["dir"] for p in profiles if p["exists"]], browser, deadline
+    )
     for unreadable in store["unreadable"]:
         problem(f"{unreadable['file']}: {unreadable['error']}")
     return {
@@ -727,6 +729,10 @@ ENCRYPTED_COLUMNS = [
 
 
 QUERY_SECONDS = 2  # for one database; real ones answer in milliseconds
+REPORT_QUERY_SECONDS = 30  # for all of them together
+# The values looked at are cookies, passwords and tokens, a few KiB at most.
+# With this no single step of a query can be made to build something huge.
+MAX_SQL_VALUE = 1 << 20
 
 
 def password_store_flag(opts):
@@ -735,7 +741,7 @@ def password_store_flag(opts):
     return opts.get("--password-store", "").split(" ")[0] or None
 
 
-def value_tags(path, table, column):
+def value_tags(path, table, column, deadline=math.inf):
     """Counter of the stores named by the tags of the non-empty values in one column.
 
     Values with no known tag are counted as "other"; neither they nor any
@@ -746,16 +752,24 @@ def value_tags(path, table, column):
     or miss the newest rows, and rows still only in a -wal file are not seen.
 
     The file is whatever was found on disk. A query that runs longer than
-    QUERY_SECONDS is interrupted (a "table" may be a view built to never end),
-    and the answer has at most one row per known tag.
+    QUERY_SECONDS, or past `deadline` (a time.monotonic() value), is
+    interrupted: a "table" may be a view built to never end. The clock is
+    looked at between the steps of SQLite's virtual machine, so no one step
+    may be slow either: values are limited to MAX_SQL_VALUE bytes. The
+    answer has at most one row per known tag.
     """
+    if time.monotonic() > deadline:
+        raise TimeoutError("not read: the time allowed for databases is used up")
+    deadline = min(deadline, time.monotonic() + QUERY_SECONDS)
     # As bytes: a path that is not UTF-8 cannot be quoted as text.
     uri = "file:" + urllib.parse.quote(os.fsencode(path)) + "?mode=ro&immutable=1"
     con = sqlite3.connect(uri, uri=True)
-    deadline = time.monotonic() + QUERY_SECONDS
-    con.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+    con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE)
+    con.set_progress_handler(lambda: time.monotonic() > deadline, 100)
     known = ", ".join(f"x'{tag.hex()}'" for tag in STORE_BY_TAG)
     try:
+        # Functions and virtual tables that a schema may not use unasked.
+        con.execute("PRAGMA trusted_schema=OFF")
         # Names in [brackets], not "quotes": SQLite takes a quoted name it
         # does not know for a string, and would count the rows of a table
         # that has lost the column as untagged instead of failing.
@@ -772,7 +786,7 @@ def value_tags(path, table, column):
     return tags
 
 
-def password_store(udd, profile_dirs, browser):
+def password_store(udd, profile_dirs, browser, deadline=math.inf):
     """Which store a user-data-dir's secrets were encrypted with, and what its browser was told.
 
     flag          the running browser's --password-store= value; None when
@@ -789,14 +803,21 @@ def password_store(udd, profile_dirs, browser):
                   value_tags()), so the counts may miss values
     disagreement  None, or why this directory needs a look: mixed data, or
                   data from another store than the flag asks for
+
+    A database is read once however many names lead to it (profile names
+    may be links to one directory), and none is started after `deadline`.
     """
-    values, unreadable, wal_unread = Counter(), [], []
+    values, unreadable, wal_unread, seen = Counter(), [], [], set()
     for dirname in profile_dirs:
         for rel, table, column in ENCRYPTED_COLUMNS:
             path = os.path.join(udd, dirname, rel)
             wal = False
             try:
-                size = os.path.getsize(path)
+                st = os.stat(path)
+                if (st.st_dev, st.st_ino) in seen:
+                    continue  # counted already, under another name
+                seen.add((st.st_dev, st.st_ino))
+                size = st.st_size
                 try:
                     wal = os.path.getsize(path + "-wal") > 0
                 except OSError:
@@ -805,7 +826,7 @@ def password_store(udd, profile_dirs, browser):
                     wal_unread.append(os.path.join(dirname, rel))
                 if not size:
                     continue  # created but never written to
-                values += value_tags(path, table, column)
+                values += value_tags(path, table, column, deadline)
             except FileNotFoundError:
                 continue
             except Exception as e:  # noqa: BLE001
@@ -1217,6 +1238,7 @@ def emails_for(uuids, profile_paths, problems):
 
 def collect(cache=False, scan=()):
     running = running_browsers()
+    deadline = time.monotonic() + REPORT_QUERY_SECONDS
     dirs, errors = [], []
     for d in scan:
         if not os.path.isdir(d):
@@ -1227,7 +1249,7 @@ def collect(cache=False, scan=()):
         # Chrome's files are read as found, whatever shape they are in. One
         # directory this cannot make sense of must not cost the whole report.
         try:
-            d = describe(udd, running, errors)
+            d = describe(udd, running, errors, deadline)
         except Exception as e:  # noqa: BLE001
             errors.append({"user_data_dir": udd, "error": f"{type(e).__name__}: {e}"})
             continue

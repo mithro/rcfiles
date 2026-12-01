@@ -23,6 +23,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -1369,15 +1370,47 @@ def test_password_store_hostile():
         empty = os.path.join(config, "fresh", "Default", "Login Data")
         write(empty, b"")
         write(empty + "-wal", b"\0" * 32)  # stands in for a first transaction
-        for name in ("nocolumn", "slow", "fresh"):
+        # An endless view again, each row of which takes seconds to build:
+        # the clock is only looked at between rows' steps.
+        heavy = os.path.join(config, "heavy", "Default", "Cookies")
+        os.makedirs(os.path.dirname(heavy))
+        con = sqlite3.connect(heavy)
+        con.execute(
+            "CREATE VIEW cookies AS WITH RECURSIVE n(i) AS"
+            " (SELECT 1 UNION ALL SELECT i + 1 FROM n)"
+            " SELECT CAST(replace(hex(zeroblob(20000000)), '0', 'ab') AS BLOB)"
+            " AS encrypted_value FROM n"
+        )
+        con.commit()
+        con.close()
+        # Profile names that are links to one directory: its databases are
+        # one set, to be read and counted once.
+        links = os.path.join(config, "links")
+        user_data_dir(
+            links,
+            {
+                d: ({}, None)
+                for d in ("Default", *(f"Profile {i}" for i in range(1, 6)))
+            },
+        )
+        write(os.path.join(links, "Default", "Preferences"), {})
+        cookies(os.path.join(links, "Default", "Cookies"), b"v10")
+        for i in range(1, 6):
+            os.symlink("Default", os.path.join(links, f"Profile {i}"))
+        for name in ("nocolumn", "slow", "fresh", "heavy"):
             write(os.path.join(config, name, "Local State"), {"os_crypt": {}})
             write(os.path.join(config, name, "Default", "Preferences"), {})
         write(os.path.join(latin, "Local State"), {"os_crypt": {}})
         write(os.path.join(latin, "Default", "Preferences"), {})
         seconds, cp.QUERY_SECONDS = cp.QUERY_SECONDS, 0.2
         try:
+            started = time.monotonic()
             report = cp.collect()
+            took = time.monotonic() - started
             table = run()
+            late = cp.password_store(
+                links, ["Default"], None, deadline=time.monotonic() - 1
+            )
         finally:
             cp.QUERY_SECONDS = seconds
             sizes = (os.path.getsize(fresh), os.path.getsize(empty))
@@ -1407,6 +1440,31 @@ def test_password_store_hostile():
                 [("Default/Cookies", True, True)],
             ),
         )
+        by_name = {
+            os.path.basename(d["user_data_dir"]): d["password_store"]
+            for d in report["user_data_dirs"]
+        }
+        check(
+            "password store: a view with one slow step is refused, not waited for",
+            (
+                [u["error"].split(": ")[0] for u in by_name["heavy"]["unreadable"]],
+                took < 10,
+            ),
+            (["DataError"], True),
+        )
+        check(
+            "password store: a database reached under six profile names is counted once",
+            (by_name["links"]["values"]["basic"], by_name["links"]["unreadable"]),
+            (1, []),
+        )
+        check(
+            "password store: no database is started once the report's time is used up",
+            (
+                late["on_disk"],
+                [(u["file"], u["error"].split(": ")[0]) for u in late["unreadable"]],
+            ),
+            (None, [("Default/Cookies", "TimeoutError")]),
+        )
         check(
             "password store: a lost column, an endless view and a non-UTF-8 path",
             {
@@ -1420,7 +1478,8 @@ def test_password_store_hostile():
                     [p["dir"] for p in d["profiles"]],
                 )
                 for d in report["user_data_dirs"]
-                if os.path.basename(d["user_data_dir"]) != "fresh"
+                if os.path.basename(d["user_data_dir"])
+                not in ("fresh", "heavy", "links")
             },
             {
                 b"nocolumn": (None, 0, ["OperationalError"], ["Default"]),
@@ -1435,7 +1494,7 @@ def test_password_store_hostile():
                 for n in table.splitlines()
                 if n.startswith("Could not read")
             ),
-            ["Default/Cookies", "Default/Cookies", "Default/Cookies"],
+            ["Default/Cookies"] * 4,
         )
 
 
