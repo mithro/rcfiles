@@ -437,6 +437,32 @@ def test_hostile():
         (got, [p.split(": ")[0] for p in problems], "listed twice" in problems[0]),
         ({b"a": b"v"}, [os.path.basename(tmp) + "/000004.ldb"], True),
     )
+    # Blocks at different offsets that share their bytes: each would be read.
+    write(
+        os.path.join(tmp, "000004.ldb"),
+        table_file({b"a": (5, b"v")}, compress=False, extra=[(1, 3), (2, 2)]),
+    )
+    problems = []
+    check(
+        "leveldb: a table whose blocks overlap is read up to the first that does",
+        (cp.leveldb_dict(tmp, problems), ["overlaps" in p for p in problems]),
+        ({b"a": b"v"}, [True]),
+    )
+    bombs = {
+        "more than it declares": varint(3) + b"\x08abc" + b"\x09\x03" * 50,
+        "more than any real block": varint(1 << 40) + b"\x08abc",
+    }
+    got = {}
+    for name, bomb in bombs.items():
+        try:
+            got[name] = len(cp.snappy_decompress(bomb))
+        except ValueError:
+            got[name] = "ValueError"
+    check(
+        "snappy: a block that unpacks past its declared or any sane length is refused",
+        got,
+        dict.fromkeys(bombs, "ValueError"),
+    )
     problems = []
     check(
         "leveldb: a directory that cannot be listed is a problem, not an exception",
@@ -543,10 +569,11 @@ def snappy_literal(data):
     )
 
 
-def table_file(entries, compress, repeat=1):
+def table_file(entries, compress, repeat=1, extra=()):
     """A LevelDB .ldb: one data block, {key: (sequence, value or None for a deletion)}.
 
-    `repeat` lists that block so many times in the index, as no real table does.
+    `repeat` lists that block so many times in the index, and `extra` adds
+    (offset, size) entries after it, as no real table does.
     """
 
     def block(pairs):
@@ -561,7 +588,10 @@ def table_file(entries, compress, repeat=1):
         (key + struct.pack("<Q", seq << 8 | (value is not None)), value or b"")
         for key, (seq, value) in sorted(entries.items())
     )
-    index = block([(b"\xff", varint(0) + varint(len(data) - 5))] * repeat)
+    index = block(
+        [(b"\xff", varint(0) + varint(len(data) - 5))] * repeat
+        + [(b"\xff", varint(offset) + varint(size)) for offset, size in extra]
+    )
     handles = varint(0) + varint(0) + varint(len(data)) + varint(len(index) - 5)
     return data + index + handles.ljust(40, b"\0") + bytes.fromhex("57fb808b247547db")
 

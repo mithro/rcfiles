@@ -196,6 +196,8 @@ PRUNE = {"node_modules", ".git", "Trash", "Steam"}
 # LevelDB writes tables of a few MiB and rolls its log at about 4 MiB; each
 # file is read whole, so anything far beyond that is refused, not loaded.
 MAX_LEVELDB_FILE = 256 << 20
+# A block is a few KiB unless one value is larger; Chrome's are far below this.
+MAX_LEVELDB_BLOCK = 64 << 20
 
 
 # --- a minimal read-only LevelDB reader ------------------------------------
@@ -218,9 +220,15 @@ def varint(buf, pos):
 
 
 def snappy_decompress(buf):
-    _, pos = varint(buf, 0)
+    # The block starts with its uncompressed length. Holding the output to
+    # it keeps a few MiB of copy instructions from unpacking into gigabytes.
+    declared, pos = varint(buf, 0)
+    if declared > MAX_LEVELDB_BLOCK:
+        raise ValueError("a block claims to unpack to more than any real one")
     out = bytearray()
     while pos < len(buf):
+        if len(out) > declared:
+            raise ValueError("a block unpacks to more than it declares")
         tag = buf[pos]
         pos += 1
         kind = tag & 3
@@ -279,14 +287,16 @@ def read_table(data):
     _, pos = varint(footer, pos)
     index_offset, pos = varint(footer, pos)
     index_size, pos = varint(footer, pos)
-    seen = set()
+    read_to = 0
     for _, handle in read_block(data, index_offset, index_size):
         block_offset, p = varint(handle, 0)
         block_size, p = varint(handle, p)
-        # No real table does this; one built to would be read many times over.
-        if block_offset in seen:
-            raise ValueError("a data block is listed twice")
-        seen.add(block_offset)
+        # A real table lists its blocks in file order, each after the last.
+        # One built to list a block twice, or blocks that overlap, would be
+        # read many times over.
+        if block_offset < read_to:
+            raise ValueError("a data block is listed twice or overlaps another")
+        read_to = block_offset + block_size
         for internal_key, value in read_block(data, block_offset, block_size):
             trailer = struct.unpack("<Q", internal_key[-8:])[0]
             yield trailer >> 8, trailer & 0xFF, internal_key[:-8], value
