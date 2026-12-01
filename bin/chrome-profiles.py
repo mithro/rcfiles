@@ -92,6 +92,9 @@ Where each fact comes from:
                without losing logins. A running browser's --password-store=
                flag is added when it differs ("BUT flag ..." when it asks for
                another store than the data is in). Only counts are reported.
+               A database that a running browser has in WAL mode keeps its
+               newest writes in a -wal file, which is not read; those are
+               listed in "wal_unread" and noted under the table.
 
 JSON shape:
   {"user_data_dirs": [{"user_data_dir": str,
@@ -104,6 +107,7 @@ JSON shape:
                            "values": {"basic": int, "keyring": int,
                                       "portal": int, "other": int},
                            "unreadable": [{"file": str, "error": str}],
+                           "wal_unread": [str],      files with a -wal beside
                            "disagreement": null | str},
                        "singleton_lock": {"state", "target", "hostname", "pid",
                                           "pid_alive", "detail"},
@@ -770,27 +774,41 @@ def password_store(udd, profile_dirs, browser):
     values        how many values name each store, plus "other" (untagged)
     unreadable    [{"file", "error"}] for each database that could not be
                   read; describe() also lists these in the report's "errors"
+    wal_unread    the databases that had a non-empty -wal file beside them:
+                  a browser has them open in WAL mode and its newest writes
+                  are only in that file, which is never read (see
+                  value_tags()), so the counts may miss values
     disagreement  None, or why this directory needs a look: mixed data, or
                   data from another store than the flag asks for
     """
-    values, unreadable = Counter(), []
+    values, unreadable, wal_unread = Counter(), [], []
     for dirname in profile_dirs:
         for rel, table, column in ENCRYPTED_COLUMNS:
             path = os.path.join(udd, dirname, rel)
+            wal = False
             try:
-                if not os.path.getsize(path):
+                size = os.path.getsize(path)
+                try:
+                    wal = os.path.getsize(path + "-wal") > 0
+                except OSError:
+                    pass  # no such file: the usual case
+                if wal:
+                    wal_unread.append(os.path.join(dirname, rel))
+                if not size:
                     continue  # created but never written to
                 values += value_tags(path, table, column)
             except FileNotFoundError:
                 continue
             except Exception as e:  # noqa: BLE001
                 # Whatever the file turned out to be, it costs only itself.
-                unreadable.append(
-                    {
-                        "file": os.path.join(dirname, rel),
-                        "error": f"{type(e).__name__}: {e}",
-                    }
-                )
+                error = f"{type(e).__name__}: {e}"
+                if wal:
+                    # Typically "no such table": it is in the -wal file so far.
+                    error += (
+                        " (a browser has it open with a -wal file, which holds"
+                        " its newest writes and is not read)"
+                    )
+                unreadable.append({"file": os.path.join(dirname, rel), "error": error})
     stores = sorted(s for s in set(STORE_BY_TAG.values()) if values[s])
     on_disk = None if not stores else stores[0] if len(stores) == 1 else "mixed"
     flag = browser.get("password_store") if browser else None
@@ -812,6 +830,7 @@ def password_store(udd, profile_dirs, browser):
             s: values[s] for s in [*sorted(set(STORE_BY_TAG.values())), "other"]
         },
         "unreadable": unreadable,
+        "wal_unread": wal_unread,
         "disagreement": disagreement,
     }
 
@@ -834,11 +853,20 @@ def password_store_cell(store):
 
 def password_store_notes(report):
     """A line under the tables for each directory whose password store needs a look."""
-    return [
-        f"Password store of {d['user_data_dir']}: {d['password_store']['disagreement']}."
-        for d in report["user_data_dirs"]
-        if d["password_store"]["disagreement"]
-    ]
+    notes = []
+    for d in report["user_data_dirs"]:
+        store = d["password_store"]
+        if store["disagreement"]:
+            notes.append(
+                f"Password store of {d['user_data_dir']}: {store['disagreement']}."
+            )
+        if store["wal_unread"]:
+            notes.append(
+                f"Password store of {d['user_data_dir']}: {len(store['wal_unread'])}"
+                " database(s) are open in a browser with a -wal file, which is not"
+                " read, so its newest values are not counted (see --json)."
+            )
+    return notes
 
 
 def describe_profile(udd, dirname, info, problem):

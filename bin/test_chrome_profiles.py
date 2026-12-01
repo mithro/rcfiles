@@ -1250,12 +1250,29 @@ def test_password_store():
             ([0], 1),
         )
         check(
+            "password store: only the database with a -wal file is listed as unread",
+            {name: s["wal_unread"] for name, s in stores.items() if s["wal_unread"]},
+            {"wal": ["Default/Cookies"]},
+        )
+        check(
+            "password store: an unread -wal file is noted under the table and the Markdown",
+            [
+                [
+                    line.split(": ", 1)[1].split(" database(s)")[0]
+                    for line in text.split("\n\n", 1)[-1].splitlines()
+                    if line.startswith("Password store of ") and "-wal" in line
+                ]
+                for text in (table, markdown)
+            ],
+            [["1"], ["1"]],
+        )
+        check(
             "password store: disagreements are noted under the table and the Markdown",
             [
                 sorted(
                     line.split(":")[0].replace(config + os.sep, "")
                     for line in text.split("\n\n", 1)[-1].splitlines()
-                    if line.startswith("Password store of ")
+                    if line.startswith("Password store of ") and "-wal" not in line
                 )
                 for text in (table, markdown)
             ],
@@ -1309,7 +1326,20 @@ def test_password_store_hostile():
             "utf-8", "surrogateescape"
         )
         cookies(os.path.join(latin, "Default", "Cookies"), b"v11")
-        for name in ("nocolumn", "slow"):
+        # A table a running browser has created but not yet checkpointed: the
+        # main file does not have it, and the reason is worth saying.
+        fresh = os.path.join(config, "fresh", "Default", "Cookies")
+        os.makedirs(os.path.dirname(fresh))
+        writer = sqlite3.connect(fresh)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE cookies (encrypted_value BLOB)")
+        writer.execute("INSERT INTO cookies VALUES (?)", (b"v11" + CIPHERTEXT,))
+        writer.commit()
+        # And one whose main file is still empty, every page being in the -wal.
+        empty = os.path.join(config, "fresh", "Default", "Login Data")
+        write(empty, b"")
+        write(empty + "-wal", b"\0" * 32)  # stands in for a first transaction
+        for name in ("nocolumn", "slow", "fresh"):
             write(os.path.join(config, name, "Local State"), {"os_crypt": {}})
             write(os.path.join(config, name, "Default", "Preferences"), {})
         write(os.path.join(latin, "Local State"), {"os_crypt": {}})
@@ -1320,6 +1350,33 @@ def test_password_store_hostile():
             table = run()
         finally:
             cp.QUERY_SECONDS = seconds
+            sizes = (os.path.getsize(fresh), os.path.getsize(empty))
+            writer.close()
+        (fresh_store,) = [
+            d["password_store"]
+            for d in report["user_data_dirs"]
+            if os.path.basename(d["user_data_dir"]) == "fresh"
+        ]
+        check(
+            "password store: a table still only in a -wal file is unreadable, and says why",
+            (
+                sizes[0] > 0,
+                sizes[1],
+                fresh_store["on_disk"],
+                fresh_store["wal_unread"],
+                [
+                    (u["file"], "no such table" in u["error"], "-wal" in u["error"])
+                    for u in fresh_store["unreadable"]
+                ],
+            ),
+            (
+                True,
+                0,
+                None,
+                ["Default/Cookies", "Default/Login Data"],
+                [("Default/Cookies", True, True)],
+            ),
+        )
         check(
             "password store: a lost column, an endless view and a non-UTF-8 path",
             {
@@ -1333,6 +1390,7 @@ def test_password_store_hostile():
                     [p["dir"] for p in d["profiles"]],
                 )
                 for d in report["user_data_dirs"]
+                if os.path.basename(d["user_data_dir"]) != "fresh"
             },
             {
                 b"nocolumn": (None, 0, ["OperationalError"], ["Default"]),
@@ -1347,7 +1405,7 @@ def test_password_store_hostile():
                 for n in table.splitlines()
                 if n.startswith("Could not read")
             ),
-            ["Default/Cookies", "Default/Cookies"],
+            ["Default/Cookies", "Default/Cookies", "Default/Cookies"],
         )
 
 
