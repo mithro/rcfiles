@@ -14,7 +14,9 @@ only. Linux only.
   chrome-profiles.py --scan DIR         # also walk DIR, however deep
 
 Where it looks. A user-data-dir is any directory holding a `Local State` file
-with a `profile.info_cache` (Electron apps have the file but not the cache).
+that either lists profiles in `profile.info_cache` or, as a headless browser
+leaves it, sits beside a `Default` or `Profile N` directory with Preferences
+(Electron apps have the file but neither).
   $XDG_CONFIG_HOME/*            Chrome, Chromium and anything started with
                                 --user-data-dir=~/.config/<name>
   ~/chrome/*                    the chrome-personal.sh / chrome-work.sh dirs
@@ -36,8 +38,19 @@ Where each fact comes from:
                in on the web in that profile; not the same as the Chrome login)
   running      /proc: a chrome or chromium executable with no --type= argument
                is a browser; its --user-data-dir (or the channel default)
-               names the directory. That pid is the root of its process tree.
-  windows      Local State -> profile.last_active_profiles. One browser
+               names the directory. That pid is the root of its process tree;
+               of several on one directory, the one that started first.
+               Chrome usually rewrites its command line with spaces, which
+               cannot always be split back: a directory that no longer exists
+               keeps a URL that followed it. The rewrite also wipes the
+               browser's environment, so a default directory is worked out
+               from this tool's own $HOME and $XDG_CONFIG_HOME (the same
+               thing for a browser of the same user), and `display` is
+               usually null. Flatpak, Fedora and Chrome for Testing defaults
+               and $CHROME_CONFIG_HOME are not known: such a browser is noted
+               under the table with no profile list unless its directory is
+               found by the search.
+  windows     Local State -> profile.last_active_profiles. One browser
                process serves every profile in its directory, so this is the
                only record of which profiles have windows; written lazily.
   claude ext   <profile>/Preferences (or Secure Preferences)
@@ -50,7 +63,9 @@ Where each fact comes from:
   email        looked up from the account UUID in two places: ~/.claude.json
                `oauthAccount` (the account Claude Code uses), and the claude.ai
                site data (IndexedDB) of every profile found, where the
-               signed-in account's UUID and email sit side by side. "?" means
+               signed-in account's UUID and email sit side by side. The second
+               is a best guess (the nearest email, by majority) and is marked
+               "~" in the tables; `email_source` says which it was. "?" means
                no profile on this machine has that account's claude.ai data.
   signed in    `tokenScope` present and no `lastAuthFailureReason`. This is
                the extension's last recorded state, not a live check.
@@ -60,11 +75,22 @@ JSON shape:
                        "running": null | {"pid", "exe", "display", "cdp_port"},
                        "profiles": [{"dir", "name", "exists", "chrome_signin",
                                      "sync", "web_accounts", "windows_open",
-                                     "claude_extension": {"installed", ...}}]}],
-   "errors": [{"user_data_dir": str, "error": str}],
+                                     "claude_extension": {...}}]}],
+   "errors": [{"user_data_dir": str | null, "error": str}],
    "unmatched_running": {user-data-dir: {...}}}
-A directory whose files could not be made sense of is listed in "errors" (and
-noted under the tables) instead of stopping the report. Profiles listed in Local State whose directory is gone have "exists": false;
+  claude_extension is {"installed": false}, or "installed", "version",
+  "enabled", "disable_reasons" and, once the extension has storage,
+  "account_uuid", "org_uuid", "signed_in", "auth_failure", "browser_name",
+  "device_id", "account_email", "email_source".
+The JSON holds no tokens, but the account, organisation and device IDs and the
+email addresses identify you: read it through before pasting it anywhere.
+
+A file or profile that could not be made sense of is listed in "errors" (and
+noted under the tables) instead of stopping the report; the rest of its
+directory is still reported. "user_data_dir" is null for ~/.claude.json and
+the email lookup.
+
+Profiles listed in Local State whose directory is gone have "exists": false;
 the tables leave them out and say how many were skipped.
 """
 
@@ -107,6 +133,9 @@ SEARCH_ROOTS = [
     (".var/app", 4),
 ]
 PRUNE = {"node_modules", ".git", "Trash", "Steam"}
+# LevelDB writes tables of a few MiB and rolls its log at about 4 MiB; each
+# file is read whole, so anything far beyond that is refused, not loaded.
+MAX_LEVELDB_FILE = 256 << 20
 
 
 # --- a minimal read-only LevelDB reader ------------------------------------
@@ -116,14 +145,16 @@ PRUNE = {"node_modules", ".git", "Trash", "Steam"}
 
 
 def varint(buf, pos):
-    result = shift = 0
-    while True:
+    result = 0
+    # Ten bytes hold 64 bits. Without the limit a damaged file's run of 0xff
+    # bytes is read as one ever-longer number, which takes quadratic time.
+    for shift in range(0, 70, 7):
         byte = buf[pos]
         pos += 1
         result |= (byte & 0x7F) << shift
         if not byte & 0x80:
             return result, pos
-        shift += 7
+    raise ValueError("varint longer than ten bytes")
 
 
 def snappy_decompress(buf):
@@ -243,10 +274,13 @@ def leveldb_entries(directory):
             if name.endswith(".log")
             else None
         )
-        if not reader:
+        path = os.path.join(directory, name)
+        if not reader or not os.path.isfile(path):  # a FIFO would block the read
             continue
         try:
-            with open(os.path.join(directory, name), "rb") as f:
+            if os.path.getsize(path) > MAX_LEVELDB_FILE:
+                raise ValueError("too large to be a LevelDB file; skipped")
+            with open(path, "rb") as f:
                 yield from reader(f.read())
         except (OSError, ValueError, IndexError, struct.error) as e:
             print(
@@ -266,12 +300,41 @@ def leveldb_dict(directory):
 # --- finding browsers and profiles -------------------------------------------
 
 
-def load_json(path):
+def load_json(path, problems=None):
+    """The JSON object in the file `path`, or None.
+
+    A missing file is normal and silent. One that is there but cannot be read
+    as a JSON object gets a line in `problems`, so that it is reported rather
+    than mistaken for "nothing recorded".
+    """
     try:
+        if not os.path.isfile(path):  # also keeps a FIFO from blocking the read
+            if os.path.lexists(path):
+                raise ValueError("not a regular file")
+            return None
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise TypeError("not a JSON object")
+    except (OSError, ValueError, TypeError) as e:
+        if problems is not None:
+            problems.append(f"{os.path.basename(path)}: {type(e).__name__}: {e}")
         return None
+    return data
+
+
+def dig(obj, *keys):
+    """obj[key][key]..., or None as soon as a level is missing or is not an object."""
+    for key in keys:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def text(value):
+    """`value` if it is a non-empty string, else None: Chrome's files are read as found."""
+    return value if isinstance(value, str) and value else None
 
 
 def home():
@@ -327,15 +390,22 @@ def default_user_data_dir(exe, env):
     return None
 
 
+def start_time(proc):
+    """When the process started, in clock ticks since boot (0 if unreadable)."""
+    try:
+        with open(proc + "/stat", "rb") as f:
+            # Field 22. The name in field 2 may hold spaces and brackets, so
+            # count from the last ")": state is then field 3.
+            return int(f.read().rpartition(b")")[2].split()[19])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
 def running_browsers(proc_root="/proc"):
     """{user-data-dir: {pid, exe, display, cdp_port}} for every Chrome browser process."""
-    found = {}
-    # Oldest first, and the first claim on a directory stands: a later `chrome
-    # URL` that only hands its URL to the running browser must not replace it.
-    for proc in sorted(
-        glob.glob(os.path.join(proc_root, "[0-9]*")),
-        key=lambda p: int(os.path.basename(p)),
-    ):
+    candidates = []
+    for proc in glob.glob(os.path.join(proc_root, "[0-9]*")):
+        pid = int(os.path.basename(proc))
         try:
             exe = os.readlink(proc + "/exe")
             exe = exe.removesuffix(" (deleted)")  # replaced by an update while running
@@ -351,6 +421,10 @@ def running_browsers(proc_root="/proc"):
                 )
             if not is_browser:
                 continue  # renderer, GPU, utility, zygote, crashpad
+            # Usually empty: the rewritten command line of a real Chrome
+            # overruns its environment. The values then come from this tool's
+            # own environment, which is right for a browser of the same user
+            # and session and a guess otherwise.
             with open(proc + "/environ", "rb") as f:
                 env = dict(
                     e.split("=", 1)
@@ -359,14 +433,25 @@ def running_browsers(proc_root="/proc"):
                 )
         except OSError:
             continue  # exited, or not ours to read
+        candidates.append((start_time(proc), pid, exe, opts, env))
+    found = {}
+    # Oldest first, and the first claim on a directory stands: a later `chrome
+    # URL` that only hands its URL to the running browser must not replace it.
+    # Pids are the tie-break only; they wrap, so they do not give the order.
+    for _, pid, exe, opts, env in sorted(candidates, key=lambda c: c[:2]):
         udd = (
             opts.get("--user-data-dir")
             or env.get("CHROME_USER_DATA_DIR")
             or default_user_data_dir(exe, env)
-            or f"?unknown-default-for:{exe}:{os.path.basename(proc)}"
+            or f"?unknown-default-for:{exe}:{pid}"
         )
         if not udd.startswith("?"):
-            udd = os.path.realpath(udd)
+            # Relative, and the browser's working directory could not be read.
+            udd = (
+                os.path.realpath(udd)
+                if os.path.isabs(udd)
+                else f"?relative:{udd}:{pid}"
+            )
         if udd in found:
             continue
         port = opts.get("--remote-debugging-port")
@@ -377,11 +462,11 @@ def running_browsers(proc_root="/proc"):
             except OSError:
                 pass
         found[udd] = {
-            "pid": int(os.path.basename(proc)),
+            "pid": pid,
             "exe": exe,
             # Both are reported: which one Chrome draws on depends on its ozone
             # platform choice, which a browser's command line need not show.
-            # None when /proc/<pid>/environ reads empty, as it sometimes does.
+            # None for most real browsers, whose environment reads empty.
             "display": " ".join(
                 f"{k}={env[k]}" for k in ("DISPLAY", "WAYLAND_DISPLAY") if env.get(k)
             )
@@ -444,10 +529,22 @@ def user_data_dirs(running, cache=False, scan=()):
     return sorted(dirs)
 
 
-def describe(udd, running):
-    state = load_json(os.path.join(udd, "Local State")) or {}
-    cache = state.get("profile", {}).get("info_cache")
-    if not cache:
+def describe(udd, running, errors):
+    """One user-data-dir's entry in the report, or None if it is not a browser's.
+
+    Whatever could not be read is appended to `errors`, one entry per file or
+    profile, and the rest of the directory is still reported.
+    """
+
+    def problem(message):
+        errors.append({"user_data_dir": udd, "error": message})
+
+    problems = []
+    state = load_json(os.path.join(udd, "Local State"), problems) or {}
+    for p in problems:
+        problem(p)
+    cache = dig(state, "profile", "info_cache")
+    if not isinstance(cache, dict) or not cache:
         # A headless browser writes no info_cache but still has profile
         # directories. An Electron app keeps Preferences at the top instead.
         cache = {
@@ -457,64 +554,90 @@ def describe(udd, running):
         }
     if not cache:
         return None  # an Electron app, or not a browser profile directory
-    open_profiles = state.get("profile", {}).get("last_active_profiles") or []
+    open_profiles = dig(state, "profile", "last_active_profiles")
+    if not isinstance(open_profiles, list):
+        open_profiles = []
     browser = running.get(udd)
     profiles = []
     for dirname, info in sorted(cache.items()):
-        prefs = load_json(os.path.join(udd, dirname, "Preferences"))
-        services = (prefs or {}).get("google", {}).get("services", {})
-        sync = (prefs or {}).get("sync", {})
-        signed_in = info.get("user_name") or None
-        if not signed_in:
-            sync_on = None
-        elif prefs is None:  # fall back to Local State's copy of the consent bit
-            sync_on = bool(info.get("is_consented_primary_account"))
+        # The name is joined to the path: one that leads elsewhere would
+        # report another directory's profile as this one's.
+        if "/" in dirname or dirname in ("", ".", ".."):
+            problem(f"{dirname!r}: not a profile directory name")
+        elif not isinstance(info, dict):
+            problem(f"{dirname}: its info_cache entry is not an object")
         else:
-            sync_on = bool(
-                services.get("consented_to_sync") and sync.get("has_setup_completed")
-            )
-        exists = os.path.isdir(os.path.join(udd, dirname))
-        profiles.append(
-            {
-                "dir": dirname,
-                "name": info.get("name") if isinstance(info.get("name"), str) else None,
-                "exists": exists,
-                "chrome_signin": signed_in,
-                "sync": sync_on,
-                "web_accounts": [
-                    a.get("email")
-                    for a in (prefs or {}).get("account_info", [])
-                    if a.get("email")
-                ],
-                "windows_open": bool(browser) and dirname in open_profiles,
-                "claude_extension": extension_state(os.path.join(udd, dirname))
-                if exists
-                else {"installed": False},
-            }
-        )
+            try:
+                profile = describe_profile(udd, dirname, info, problem)
+            except Exception as e:  # noqa: BLE001
+                # The backstop for a shape nobody thought of: it costs this
+                # profile, not its neighbours.
+                problem(f"{dirname}: {type(e).__name__}: {e}")
+                continue
+            profile["windows_open"] = bool(browser) and dirname in open_profiles
+            profiles.append(profile)
     return {"user_data_dir": udd, "running": browser, "profiles": profiles}
+
+
+def describe_profile(udd, dirname, info, problem):
+    path = os.path.join(udd, dirname)
+    problems = []
+    prefs = load_json(os.path.join(path, "Preferences"), problems)
+    for p in problems:
+        problem(f"{dirname}/{p}")
+    signed_in = text(info.get("user_name"))
+    if not signed_in:
+        sync_on = None
+    elif prefs is None:  # fall back to Local State's copy of the consent bit
+        sync_on = bool(info.get("is_consented_primary_account"))
+    else:
+        sync_on = bool(
+            dig(prefs, "google", "services", "consented_to_sync")
+            and dig(prefs, "sync", "has_setup_completed")
+        )
+    accounts = dig(prefs, "account_info")
+    exists = os.path.isdir(path)
+    return {
+        "dir": dirname,
+        "name": text(info.get("name")),
+        "exists": exists,
+        "chrome_signin": signed_in,
+        "sync": sync_on,
+        "web_accounts": [
+            a["email"]
+            for a in (accounts if isinstance(accounts, list) else [])
+            if isinstance(a, dict) and text(a.get("email"))
+        ],
+        "windows_open": False,  # filled in by describe()
+        "claude_extension": extension_state(path, prefs, problems)
+        if exists
+        else {"installed": False},
+    }
 
 
 # --- the Claude in Chrome extension ------------------------------------------
 
 
-def extension_state(profile_path):
-    """What Chrome and the extension itself record about Claude in Chrome in one profile."""
-    entry = None
-    for prefs_file in ("Preferences", "Secure Preferences"):
-        settings = (
-            (load_json(os.path.join(profile_path, prefs_file)) or {})
-            .get("extensions", {})
-            .get("settings", {})
-        )
-        entry = entry or settings.get(EXTENSION_ID)
-    if entry is None:
+def extension_state(profile_path, prefs, problems):
+    """What Chrome and the extension itself record about Claude in Chrome in one profile.
+
+    `prefs` is the profile's Preferences as already loaded (or None).
+    """
+    entry = dig(prefs, "extensions", "settings", EXTENSION_ID) or dig(
+        load_json(os.path.join(profile_path, "Secure Preferences"), problems),
+        "extensions",
+        "settings",
+        EXTENSION_ID,
+    )
+    if not isinstance(entry, dict):
         return {"installed": False}
-    reasons = entry.get("disable_reasons", [])  # a list now, a bitmask in older Chrome
+    # A list now, a bitmask in older Chrome; empty or 0 either way when enabled.
+    reasons = entry.get("disable_reasons") or []
     out = {
         "installed": True,
-        "version": entry.get("manifest", {}).get("version")
-        or entry.get("path", "").rpartition("/")[2].split("_")[0],
+        "version": text(dig(entry, "manifest", "version"))
+        or (text(entry.get("path")) or "").rpartition("/")[2].split("_")[0]
+        or None,
         "enabled": not reasons and entry.get("state", 1) == 1,
         "disable_reasons": reasons,
     }
@@ -537,9 +660,9 @@ def extension_state(profile_path):
             "org_uuid": org.get("uuid") if isinstance(org, dict) else None,
             "signed_in": b"tokenScope" in storage and not failure,
             "auth_failure": failure,
-            "browser_name": value(b"bridgeDisplayName")
-            or value(b"bridgeDefaultDisplayName"),
-            "device_id": value(b"bridgeDeviceId"),
+            "browser_name": text(value(b"bridgeDisplayName"))
+            or text(value(b"bridgeDefaultDisplayName")),
+            "device_id": text(value(b"bridgeDeviceId")),
         }
     )
     return out
@@ -552,14 +675,19 @@ EMAIL = re.compile(
 )
 
 
-def emails_for(uuids, profile_paths):
-    """{account uuid: (email, where it was found)} for as many of `uuids` as this machine can name."""
+def emails_for(uuids, profile_paths, problems):
+    """{account uuid: (email, where it was found)} for as many of `uuids` as this machine can name.
+
+    ~/.claude.json states its pair outright. The site-data match is a best
+    guess: the email nearest to the UUID, by majority over every copy found.
+    """
     found = {}
-    account = (load_json(os.path.join(home(), ".claude.json")) or {}).get(
-        "oauthAccount"
-    ) or {}
-    if account.get("accountUuid") in uuids and account.get("emailAddress"):
-        found[account["accountUuid"]] = (account["emailAddress"], "~/.claude.json")
+    account = dig(
+        load_json(os.path.join(home(), ".claude.json"), problems), "oauthAccount"
+    )
+    known, email = text(dig(account, "accountUuid")), text(dig(account, "emailAddress"))
+    if known in uuids and email:
+        found[known] = (email, "~/.claude.json")
     # claude.ai caches the signed-in account as JSON-like records in IndexedDB.
     # Count which email sits closest to each UUID across every profile's copy.
     votes = {u: Counter() for u in uuids if u not in found}
@@ -571,21 +699,21 @@ def emails_for(uuids, profile_paths):
         if not os.path.isdir(idb):
             continue
         for _, _, _, blob in leveldb_entries(idb):
-            for text in (
+            for data in (
                 (blob, blob.replace(b"\0", b"")) if b"@\0" in blob else (blob,)
             ):  # UTF-16 strings too
                 for uuid, needle in needles.items():
-                    at = text.find(needle)
+                    at = data.find(needle)
                     while at != -1:
                         start = max(0, at - 600)
                         near = min(
-                            EMAIL.finditer(text[start : at + 600]),
+                            EMAIL.finditer(data[start : at + 600]),
                             key=lambda m: abs(m.start() - (at - start)),
                             default=None,
                         )
                         if near:
                             votes[uuid][near.group(1).decode()] += 1
-                        at = text.find(needle, at + 1)
+                        at = data.find(needle, at + 1)
     for uuid, counter in votes.items():
         if counter:
             found[uuid] = (counter.most_common(1)[0][0], "claude.ai site data")
@@ -599,22 +727,29 @@ def collect(cache=False, scan=()):
         # Chrome's files are read as found, whatever shape they are in. One
         # directory this cannot make sense of must not cost the whole report.
         try:
-            d = describe(udd, running)
+            d = describe(udd, running, errors)
         except Exception as e:  # noqa: BLE001
             errors.append({"user_data_dir": udd, "error": f"{type(e).__name__}: {e}"})
             continue
         if d:
             dirs.append(d)
     exts = [p["claude_extension"] for d in dirs for p in d["profiles"]]
-    emails = emails_for(
-        {e["account_uuid"] for e in exts if e.get("account_uuid")},
-        [
-            os.path.join(d["user_data_dir"], p["dir"])
-            for d in dirs
-            for p in d["profiles"]
-            if p["exists"]
-        ],
-    )
+    problems = []
+    try:
+        emails = emails_for(
+            {e["account_uuid"] for e in exts if e.get("account_uuid")},
+            [
+                os.path.join(d["user_data_dir"], p["dir"])
+                for d in dirs
+                for p in d["profiles"]
+                if p["exists"]
+            ],
+            problems,
+        )
+    except Exception as e:  # noqa: BLE001
+        emails = {}
+        problems.append(f"email lookup: {type(e).__name__}: {e}")
+    errors += [{"user_data_dir": None, "error": p} for p in problems]
     for e in exts:
         if e["installed"]:
             e["account_email"], e["email_source"] = emails.get(
@@ -666,6 +801,9 @@ def rows_for(report, web_logins):
                 continue
             e = p["claude_extension"]
             uuid = e.get("account_uuid")
+            email = e.get("account_email")
+            if email and e.get("email_source") != "~/.claude.json":
+                email = GUESS + email
             row = [
                 udd,
                 p["dir"],
@@ -685,26 +823,38 @@ def rows_for(report, web_logins):
                 else "yes"
                 if e["signed_in"]
                 else f"no ({e['auth_failure'] or 'no token'})",
-                "" if not uuid else e["account_email"] or f"? ({uuid[:8]})",
+                "" if not uuid else email or f"? ({uuid[:8]})",
             ]
             if web_logins:
                 row.append(", ".join(p["web_accounts"]) or "-")
-            group.append(row)
+            group.append([clean(cell) for cell in row])
         if group:
             groups.append(group)
     return header, groups, stale
 
 
-def width(text):
-    """Terminal columns `text` occupies (wide CJK counts two, combining marks none)."""
+GUESS = "~"  # before a Claude account that was matched, not read outright
+
+
+def clean(cell):
+    """`cell` as one line of text: a newline or escape in a profile name becomes a space."""
+    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in str(cell))
+
+
+def width(cell):
+    """Terminal columns `cell` occupies: wide CJK counts two; combining marks,
+    joiners and variation selectors none."""
     return sum(
         0
-        if unicodedata.combining(c)
+        if unicodedata.category(c) in ("Mn", "Me", "Cf")
         else 2
         if unicodedata.east_asian_width(c) in "WF"
         else 1
-        for c in text
+        for c in cell
     )
+
+
+MARKDOWN = re.compile(r"([\\|`*<])")  # what could start a column, code or markup
 
 
 def print_table(header, groups):
@@ -737,13 +887,20 @@ def print_table(header, groups):
 
 def print_markdown(header, groups):
     def line(cells):
-        print("| " + " | ".join(c.replace("|", "\\|") or " " for c in cells) + " |")
+        print("| " + " | ".join(c or " " for c in cells) + " |")
+
+    def path(cell):  # as code, unless it holds the character that would end it
+        return (
+            MARKDOWN.sub(r"\\\1", cell)
+            if "`" in cell
+            else "`" + cell.replace("|", "\\|") + "`"
+        )
 
     line(header)
     line(["---"] * len(header))
     for group in groups:
         for row in group:
-            line([f"`{row[0]}`", *row[1:]])
+            line([path(row[0]), *(MARKDOWN.sub(r"\\\1", c) for c in row[1:])])
 
 
 def main():
@@ -753,7 +910,12 @@ def main():
         epilog=details,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--format", choices=("table", "markdown", "json"), default="table")
+    ap.add_argument(
+        "--format",
+        choices=("table", "markdown", "json"),
+        default="table",
+        help="boxed table for a terminal (default), Markdown table, or JSON",
+    )
     ap.add_argument(
         "--json",
         action="store_const",
@@ -792,8 +954,19 @@ def main():
         notes.append(
             f"{stale} profile(s) listed in a Local State but missing on disk were left out (see --json)."
         )
+    if any(
+        p["claude_extension"].get("account_email")
+        and p["claude_extension"].get("email_source") != "~/.claude.json"
+        for d in report["user_data_dirs"]
+        for p in d["profiles"]
+        if p["exists"]
+    ):
+        notes.append(
+            f"{GUESS} before a Claude account: matched from claude.ai site data, a best guess."
+        )
     for e in report["errors"]:
-        notes.append(f"Could not read {e['user_data_dir']}: {e['error']}")
+        where = f"{e['user_data_dir']}: " if e["user_data_dir"] else ""
+        notes.append(f"Could not read {where}{e['error']}")
     for u, b in report["unmatched_running"].items():
         notes.append(
             f"Running Chrome with no readable profile list: pid {b['pid']} {u}"
