@@ -1642,6 +1642,25 @@ def test_singleton_lock():
     by_name = {
         os.path.basename(d["user_data_dir"]): d for d in report["user_data_dirs"]
     }
+    # A directory none of whose profiles is on disk has no row in the table,
+    # so nothing "above" would say which directory its stale lock is in.
+    rowless = {**by_name["reused"], "profiles": [{"dir": "Default", "exists": False}]}
+    got = cp.lock_notes(
+        {"user_data_dirs": [rowless, by_name["dead"], by_name["held"], rowless]}
+    )
+    check(
+        "lock: a stale lock with no row in the table is named, not counted",
+        [n.rpartition("/chrome/")[2].split(":")[0].split(" ")[0] for n in got],
+        ["reused", "dead", "held", "reused"],
+    )
+    got = cp.lock_notes(
+        {"user_data_dirs": [by_name["dead"], rowless, by_name["held"], by_name["dead"]]}
+    )
+    check(
+        "lock: the count is of the stale locks the table shows, and comes last",
+        [n.rpartition("/chrome/")[2].split(":")[0].split(" ")[0] for n in got],
+        ["reused", "held", "2"],
+    )
     check(
         "lock: a lone stale lock keeps its own note, saying what it names and why",
         [

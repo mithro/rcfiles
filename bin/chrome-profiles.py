@@ -1044,9 +1044,11 @@ def lock_notes(report):
     One line for each such user-data-dir, except that stale locks, which
     every browser that did not exit cleanly leaves behind, are counted in a
     single line once there is more than one: the running column already says
-    which directories they are, and --json has what each one names.
+    which directories they are, and --json has what each one names. A
+    directory with no row in the table (none of its profiles is on disk)
+    has no running column to say so, and keeps its own line.
     """
-    notes, stale = [], []
+    notes, counted = [], 0
     for d in report["user_data_dirs"]:
         lock = d.get("singleton_lock") or {}
         if lock.get("state") in LOCK_NOTES:
@@ -1054,15 +1056,18 @@ def lock_notes(report):
             if udd == home() or udd.startswith(home() + os.sep):
                 udd = "~" + udd[len(home()) :]
             line = f"{udd}: " + LOCK_NOTES[lock["state"]].format(**lock)
-            (stale if lock["state"] == "stale" else notes).append(line)
-    if len(stale) > 1:
-        summary = (
-            f"{len(stale)} user-data-dirs have a stale SingletonLock (STALE LOCK "
-            "above): each names a process on this host that is gone or is not "
-            "using that directory (see --json)."
-        )
-        stale = [summary]
-    return notes + stale
+            in_table = any(p.get("exists") for p in d.get("profiles", ()))
+            countable = lock["state"] == "stale" and in_table
+            counted += countable
+            notes.append((countable, line))
+    if counted < 2:
+        return [line for _, line in notes]
+    summary = (
+        f"{counted} user-data-dirs have a stale SingletonLock (STALE LOCK "
+        "above): each names a process on this host that is gone or is not "
+        "using that directory (see --json)."
+    )
+    return [line for countable, line in notes if not countable] + [summary]
 
 
 # --- the Claude in Chrome extension ------------------------------------------
