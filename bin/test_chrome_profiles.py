@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+"""Tests for chrome-profiles.py.
+
+Self-contained / stdlib-only to match the script it tests -- run with:
+    uv run python bin/test_chrome_profiles.py
+Exits non-zero if any case fails; prints one line per case.
+
+Everything runs against a fake $HOME and a fake /proc built in a temporary
+directory inside the repository's tmp/, so no real profile is read. The
+LevelDB stores are mostly written here as write-ahead logs, the one on-disk
+form that needs no compression or index to produce; test_leveldb also builds
+a minimal table, plain and Snappy-wrapped.
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import struct
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location(
+        "chrome_profiles", os.path.join(HERE, "chrome-profiles.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cp = _load()
+FAILED = []
+UUID_A = "11111111-2222-3333-4444-555555555555"
+UUID_B = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+SECRET = "SECRET-SENTINEL"  # stands in for every token the extension stores
+
+
+def check(name, got, want):
+    ok = got == want
+    print(f"{'ok  ' if ok else 'FAIL'} {name}")
+    if not ok:
+        print(f"       got:  {got!r}\n       want: {want!r}")
+        FAILED.append(name)
+
+
+def varint(n):
+    out = bytearray()
+    while n >= 0x80:
+        out.append(n & 0x7F | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def log_file(entries, sequence=1):
+    """A LevelDB .log holding one write batch: {key: value, or None for a deletion}."""
+    batch = struct.pack("<QI", sequence, len(entries))
+    for key, value in entries.items():
+        batch += (
+            b"\x00" + varint(len(key)) + key
+            if value is None
+            else b"\x01" + varint(len(key)) + key + varint(len(value)) + value
+        )
+    return (
+        b"\0\0\0\0" + struct.pack("<HB", len(batch), 1) + batch
+    )  # crc (unchecked), length, FULL
+
+
+def write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if isinstance(content, bytes) else "w") as f:
+        f.write(content if isinstance(content, (bytes, str)) else json.dumps(content))
+
+
+def user_data_dir(path, profiles, last_active=()):
+    """profiles: {dir: (info_cache entry, Preferences or None for a missing directory)}."""
+    write(
+        os.path.join(path, "Local State"),
+        {
+            "profile": {
+                "info_cache": {d: info for d, (info, _) in profiles.items()},
+                "last_active_profiles": list(last_active),
+            }
+        },
+    )
+    for d, (_, prefs) in profiles.items():
+        if prefs is not None:
+            write(os.path.join(path, d, "Preferences"), prefs)
+
+
+def extension(**entry):
+    return {
+        "extensions": {
+            "settings": {cp.EXTENSION_ID: {"manifest": {"version": "1.2.3"}, **entry}}
+        }
+    }
+
+
+def storage(profile, **values):
+    write(
+        os.path.join(
+            profile, "Local Extension Settings", cp.EXTENSION_ID, "000003.log"
+        ),
+        log_file({k.encode(): json.dumps(v).encode() for k, v in values.items()}),
+    )
+
+
+def run(*argv):
+    """What main() prints for these arguments."""
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        sys.argv = ["chrome-profiles.py", *argv]
+        cp.main()
+    # A StringIO takes anything; a terminal or a pipe has to encode it.
+    text.getvalue().encode("utf-8")
+    return text.getvalue()
+
+
+@contextlib.contextmanager
+def fake_home(running=None):
+    """A fresh $HOME; cp.running_browsers answers `running` unless that is None."""
+    home = tempfile.mkdtemp(dir=TMP)
+    saved = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME")}
+    os.environ["HOME"] = home
+    os.environ.pop("XDG_CONFIG_HOME", None)
+    real = cp.running_browsers
+    if running is not None:
+        cp.running_browsers = lambda: running
+    try:
+        yield home
+    finally:
+        cp.running_browsers = real
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def process(proc, pid, exe, cmdline, cwd=None, start=None):
+    """One entry of a fake /proc. `start` writes a stat file with that start time."""
+    os.makedirs(os.path.join(proc, pid))
+    os.symlink(exe, os.path.join(proc, pid, "exe"))
+    if cwd:
+        os.symlink(cwd, os.path.join(proc, pid, "cwd"))
+    write(os.path.join(proc, pid, "cmdline"), cmdline)
+    # Empty, as a real browser's is: rewriting its command line overwrites it.
+    write(os.path.join(proc, pid, "environ"), "")
+    if start is not None:
+        # The name may hold spaces and brackets; the start time is field 22.
+        write(
+            os.path.join(proc, pid, "stat"),
+            f"{pid} (chrome (x) y) S " + "0 " * 18 + f"{start} 0 0\n",
+        )
+
+
+def test_hostile():
+    """Files in shapes Chrome would not write must cost one entry, not the report."""
+    try:
+        cp.varint(b"\xff" * 4000, 0)
+        got = "no error"
+    except ValueError:
+        got = "ValueError"
+    except IndexError:
+        got = "IndexError"
+    check("varint: an endless run of continuation bytes is refused", got, "ValueError")
+
+    with fake_home(running={}) as home:
+        config = os.path.join(home, ".config")
+        write(
+            os.path.join(config, "typed", "Local State"),
+            {
+                "profile": {
+                    "info_cache": {"Default": {"name": "n", "user_name": 5}},
+                    "last_active_profiles": 7,
+                }
+            },
+        )
+        write(
+            os.path.join(config, "typed", "Default", "Preferences"),
+            {
+                "google": None,
+                "sync": [],
+                "account_info": [{"email": 7}, "x", {"email": "w@example.invalid"}],
+                "extensions": {
+                    "settings": {
+                        cp.EXTENSION_ID: {
+                            "manifest": None,
+                            "path": 3,
+                            # Chrome's JSON may hold these; strict JSON may not.
+                            "disable_reasons": [float("inf"), float("nan")],
+                        }
+                    }
+                },
+            },
+        )
+        user_data_dir(
+            os.path.join(config, "mixed"),
+            {
+                "Default": ({"name": "good"}, {}),
+                "Profile 1": ({"name": "bad prefs"}, '{"truncated": '),
+                "Profile 2": (None, {}),
+                "../typed/Default": ({"name": "escape"}, None),
+                "Profile 3": ({"name": "line\nbreak \x1b[31m|`x`"}, {}),
+                # A lone surrogate is valid JSON and cannot be encoded as UTF-8.
+                "Profile 4": ({"name": "half " + chr(0xD800) + " pair"}, {}),
+                "Evil\x1b[31m\nFAKE LINE": (None, None),
+            },
+        )
+        write(
+            os.path.join(config, "mixed", "Default", "Secure Preferences"),
+            '{"extensions": ',
+        )
+        # A directory name that is not UTF-8 reaches Python as surrogates too.
+        user_data_dir(
+            os.path.join(os.fsencode(config), b"caf\xe9").decode(
+                "utf-8", "surrogateescape"
+            ),
+            {"Default": ({"name": "latin-1 dir"}, {})},
+        )
+        write(os.path.join(config, "corrupt", "Local State"), '{"profile": {"info_')
+        write(os.path.join(config, "corrupt", "Default", "Preferences"), {})
+        fine = {}
+        for label, claude_json in (
+            ("oauthAccount is a string", {"oauthAccount": "x"}),
+            ("accountUuid is a list", {"oauthAccount": {"accountUuid": [1]}}),
+            ("not JSON", "{"),
+        ):
+            write(os.path.join(home, ".claude.json"), claude_json)
+            try:
+                report = cp.collect()
+                table = run("--web-logins")
+                markdown = run("--format", "markdown", "--web-logins")
+                fine[label] = True
+            except Exception as e:  # noqa: BLE001
+                fine[label] = f"{type(e).__name__}: {e}"
+        check(
+            "hostile: no shape of ~/.claude.json or of a profile stops any format",
+            fine,
+            dict.fromkeys(fine, True),
+        )
+        dirs = {
+            d["user_data_dir"].replace(home, "~"): {p["dir"]: p for p in d["profiles"]}
+            for d in report["user_data_dirs"]
+        }
+        errors = sorted(
+            f"{(e['user_data_dir'] or '-').replace(home, '~')}: {e['error']}".split(
+                ": "
+            )[:2]
+            for e in report["errors"]
+        )
+        scan_out = run("--scan", os.path.join(home, "nope"))
+        as_json = run("--json")
+        typed = dirs["~/.config/typed"]["Default"]
+        check(
+            "hostile: wrong-typed sign-in, web login and version are dropped",
+            (
+                typed["chrome_signin"],
+                typed["web_accounts"],
+                typed["windows_open"],
+                typed["claude_extension"].get("version"),
+            ),
+            (None, ["w@example.invalid"], False, None),
+        )
+        check(
+            "hostile: one bad profile does not cost its directory's other profiles",
+            sorted(dirs["~/.config/mixed"]),
+            ["Default", "Profile 1", "Profile 3", "Profile 4"],
+        )
+        check(
+            "hostile: each file that could not be read is named in errors",
+            errors,
+            [
+                ["-", ".claude.json"],
+                ["~/.config/corrupt", "Local State"],
+                ["~/.config/mixed", "'../typed/Default'"],
+                ["~/.config/mixed", "Default/Secure Preferences"],
+                ["~/.config/mixed", "Evil\x1b[31m\nFAKE LINE"],
+                ["~/.config/mixed", "Profile 1/Preferences"],
+                ["~/.config/mixed", "Profile 2"],
+            ],
+        )
+        check(
+            "hostile: a corrupt Local State still shows its profile directories",
+            sorted(dirs["~/.config/corrupt"]),
+            ["Default"],
+        )
+        rows = table.split("\n\n")[0].splitlines()
+        check(
+            "table: control characters in a name cannot break a line",
+            ("\x1b" in table, len({len(line) for line in rows}), "line break" in table),
+            (False, 1, True),
+        )
+        check(
+            "markdown: a name cannot add a row, a column or a code span",
+            [
+                (line.count("|") - line.count("\\|"), "\\`x\\`" in line)
+                for line in markdown.split("\n\n")[0].splitlines()
+                if "break" in line
+            ],
+            [(13, True)],
+        )
+        check(
+            "notes: text from a file cannot add a line or reach the terminal raw",
+            (
+                [t for t in (table, markdown) if "\x1b" in t],
+                [n for n in table.splitlines() if n.startswith("FAKE")],
+                "Evil [31m FAKE LINE" in table,
+            ),
+            ([], [], True),
+        )
+        check(
+            "errors: a --scan directory that is not there is said so",
+            "--scan" in scan_out and "not a directory" in scan_out,
+            True,
+        )
+        check(
+            "json: no NaN or Infinity, which a strict parser refuses",
+            [word for word in ("NaN", "Infinity") if word in as_json],
+            [],
+        )
+
+    running = {}
+    with fake_home(running=running) as home:
+        config = os.path.join(home, ".config")
+        # A running browser must show up somewhere even if nothing of its
+        # directory could be read.
+        write(os.path.join(config, "nothing", "Local State"), '{"profile": ')
+        write(
+            os.path.join(config, "allbad", "Local State"),
+            {"profile": {"info_cache": {"Default": None}}},
+        )
+        for name, pid in (("nothing", 77), ("allbad", 78)):
+            running[os.path.join(config, name)] = {
+                "pid": pid,
+                "exe": "/opt/google/chrome/chrome",
+                "display": None,
+                "cdp_port": None,
+            }
+        table = run()
+        check(
+            "running: a browser on an unreadable directory is still reported",
+            ("pid 77" in table, "pid 78" in table),
+            (True, True),
+        )
+
+    with fake_home() as home:
+        proc = os.path.join(home, "proc")
+        chrome = "/opt/google/chrome/chrome"
+        # After the pid counter wraps, a `chrome URL` helper can have the lower pid.
+        process(proc, "90", chrome, chrome + " https://example.invalid/", start=999)
+        process(proc, "4000000", chrome, chrome, start=5)
+        # One whose stat cannot be read (it is exiting) must not be taken for the oldest.
+        process(proc, "50", chrome, chrome + " https://example.invalid/x")
+        process(proc, "700", chrome, chrome + "\0--user-data-dir=rel/dir\0")
+        write(os.path.join(home, "pw", "DevToolsActivePort"), b"\xff\xfe\n")
+        process(
+            proc,
+            "800",
+            chrome,
+            f"{chrome}\0--remote-debugging-port=0\0--user-data-dir={home}/pw\0",
+        )
+        # The browser's own environment reads empty, so the default directory
+        # has to come from this tool's $XDG_CONFIG_HOME, as discovery's does.
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(home, "xdg")
+        try:
+            got = {
+                u.replace(home, "~"): (b["pid"], b["cdp_port"])
+                for u, b in cp.running_browsers(proc).items()
+            }
+        except ValueError as e:
+            got = f"{type(e).__name__}: {e}"
+        check(
+            "running: oldest browser is the root whatever its pid; relative dir with no cwd unknown; "
+            "odd DevToolsActivePort ignored; default dir under $XDG_CONFIG_HOME",
+            got,
+            {
+                "~/xdg/google-chrome": (4000000, None),
+                "?relative:rel/dir:700": (700, None),
+                "~/pw": (800, "0"),
+            },
+        )
+
+    tmp = tempfile.mkdtemp(dir=TMP)
+    write(
+        os.path.join(tmp, "000004.ldb"),
+        table_file({b"a": (5, b"v")}, compress=False, repeat=3),
+    )
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        got = cp.leveldb_dict(tmp)
+    check(
+        "leveldb: a table listing one block again and again is read once, then refused",
+        (got, "listed twice" in err.getvalue()),
+        ({b"a": b"v"}, True),
+    )
+
+    # A V8 string is preceded by its length. For some lengths that byte is
+    # itself a character an address may start with: 45 is "-".
+    address = "a" * 29 + "@example.invalid"
+    profile = os.path.join(tempfile.mkdtemp(dir=TMP), "Default")
+    write(
+        os.path.join(
+            profile, "IndexedDB", "https_claude.ai_0.indexeddb.leveldb", "000003.log"
+        ),
+        log_file(
+            {
+                b"k": b'"\x24'
+                + UUID_B.encode()
+                + b'"\x0demail_address"'
+                + bytes([len(address)])
+                + address.encode()
+                + b'"'
+            }
+        ),
+    )
+    with fake_home():
+        check(
+            "email: the length byte before an address is not taken for its first character",
+            cp.emails_for({UUID_B}, [profile], []),
+            {UUID_B: (address, "claude.ai site data")},
+        )
+    check(
+        "width: joiners and variation selectors take no column",
+        (
+            cp.width("a" + chr(0x200D) + "b" + chr(0xFE0F)),
+            cp.width("日本"),
+            cp.width("e" + chr(0x301)),
+        ),
+        (2, 4, 1),
+    )
+
+
+def test_parse_cmdline():
+    check(
+        "cmdline: NUL separated browser",
+        cp.parse_cmdline(
+            "/opt/x/chrome\0--user-data-dir=/a/b\0--remote-debugging-port=0\0about:blank\0"
+        ),
+        (True, {"--user-data-dir": "/a/b", "--remote-debugging-port": "0"}),
+    )
+    check(
+        "cmdline: space separated, path with spaces, trailing URL",
+        cp.parse_cmdline(
+            "/opt/x/chrome --user-data-dir=/a/my dir --no-first-run --remote-debugging-port=9222 about:blank"
+        ),
+        (True, {"--user-data-dir": "/a/my dir", "--remote-debugging-port": "9222"}),
+    )
+    check(
+        "cmdline: child process",
+        cp.parse_cmdline("/opt/x/chrome --type=renderer --user-data-dir=/a/b")[0],
+        False,
+    )
+    check("cmdline: no options", cp.parse_cmdline("/opt/x/chrome\0"), (True, {}))
+    spaced_dir = os.path.join(tempfile.mkdtemp(dir=TMP), "my dir")
+    os.makedirs(spaced_dir)
+    check(
+        "cmdline: space separated, URL straight after --user-data-dir",
+        cp.parse_cmdline(
+            f"/opt/x/chrome --user-data-dir={spaced_dir} https://example.invalid/a b --no-first-run"
+        )[1],
+        {"--user-data-dir": spaced_dir},
+    )
+    check(
+        "cmdline: NUL separated, URL straight after --user-data-dir",
+        cp.parse_cmdline(
+            "/opt/x/chrome\0--user-data-dir=/a/b\0https://example.invalid/\0"
+        )[1],
+        {"--user-data-dir": "/a/b"},
+    )
+    check(
+        "cmdline: relative --user-data-dir is taken from the browser's cwd",
+        cp.parse_cmdline("/opt/x/chrome\0--user-data-dir=rel/p\0", cwd="/base")[1],
+        {"--user-data-dir": "/base/rel/p"},
+    )
+    snap_exe = "/snap/chromium/1/usr/lib/chromium-browser/chrome"
+    check(
+        "default dir: snap's private $HOME is not used",
+        [
+            cp.default_user_data_dir(snap_exe, {"HOME": "/h/snap/chromium/1", **env})
+            for env in (
+                {"SNAP_USER_COMMON": "/h/snap/chromium/common"},
+                {"SNAP_REAL_HOME": "/h"},
+            )
+        ],
+        ["/h/snap/chromium/common/chromium"] * 2,
+    )
+
+
+def snappy_literal(data):
+    """`data` as Snappy that is one long literal (valid, just not compressed)."""
+    return (
+        varint(len(data)) + bytes([61 << 2]) + struct.pack("<H", len(data) - 1) + data
+    )
+
+
+def table_file(entries, compress, repeat=1):
+    """A LevelDB .ldb: one data block, {key: (sequence, value or None for a deletion)}.
+
+    `repeat` lists that block so many times in the index, as no real table does.
+    """
+
+    def block(pairs):
+        raw = b"".join(
+            varint(0) + varint(len(k)) + varint(len(v)) + k + v for k, v in pairs
+        ) + struct.pack("<II", 0, 1)  # one restart point, at offset 0
+        return (
+            snappy_literal(raw) + b"\x01" if compress else raw + b"\x00"
+        ) + b"\0" * 4
+
+    data = block(
+        (key + struct.pack("<Q", seq << 8 | (value is not None)), value or b"")
+        for key, (seq, value) in sorted(entries.items())
+    )
+    index = block([(b"\xff", varint(0) + varint(len(data) - 5))] * repeat)
+    handles = varint(0) + varint(0) + varint(len(data)) + varint(len(index) - 5)
+    return data + index + handles.ljust(40, b"\0") + bytes.fromhex("57fb808b247547db")
+
+
+def test_leveldb():
+    # 9 bytes: literal "abc", then a 6-byte copy from 3 back (overlapping).
+    check(
+        "snappy: literal + overlapping copy",
+        cp.snappy_decompress(b"\x09\x08abc\x09\x03"),
+        b"abcabcabc",
+    )
+    tmp = tempfile.mkdtemp(dir=TMP)
+    write(
+        os.path.join(tmp, "000003.log"),
+        log_file({b"a": b"old", b"gone": b"x"}, sequence=1),
+    )
+    write(
+        os.path.join(tmp, "000005.log"),
+        log_file({b"a": b"new", b"gone": None}, sequence=10),
+    )
+    write(os.path.join(tmp, "LOCK"), b"")
+    check(
+        "leveldb: newest value wins, deletions drop the key",
+        cp.leveldb_dict(tmp),
+        {b"a": b"new"},
+    )
+    for compress in (False, True):
+        tmp = tempfile.mkdtemp(dir=TMP)
+        big = bytes(range(256)) * 20
+        write(
+            os.path.join(tmp, "000004.ldb"),
+            table_file(
+                {b"a": (5, b"table"), b"big": (6, big), b"gone": (7, None)}, compress
+            ),
+        )
+        write(
+            os.path.join(tmp, "000003.log"),
+            log_file({b"a": b"older", b"gone": b"x"}, sequence=1),
+        )
+        write(os.path.join(tmp, "000009.ldb"), b"not a table at all" * 10)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            got = cp.leveldb_dict(tmp)
+        check(
+            f"leveldb: table ({'snappy' if compress else 'uncompressed'}) beats older log, bad file only warns",
+            (got, "000009.ldb" in err.getvalue()),
+            ({b"a": b"table", b"big": big}, True),
+        )
+
+
+def build_home(home):
+    config = os.path.join(home, ".config")
+    main = os.path.join(config, "google-chrome")
+    user_data_dir(
+        main,
+        {
+            "Default": (
+                {"name": "Main", "user_name": "main@example.invalid"},
+                {
+                    "google": {"services": {"consented_to_sync": True}},
+                    "sync": {"has_setup_completed": True},
+                    "account_info": [{"email": "web@example.invalid"}],
+                    **extension(disable_reasons=[]),
+                },
+            ),
+            "Profile 1": (
+                {"name": "No sync", "user_name": "second@example.invalid"},
+                extension(disable_reasons=[1]),
+            ),
+            "Profile 2": ({"name": "Legacy", "user_name": ""}, extension(state=0)),
+            "Profile 9": ({"name": "Gone"}, None),
+        },
+        last_active=["Default"],
+    )
+    storage(
+        os.path.join(main, "Default"),
+        accountUuid=UUID_A,
+        tokenOrg={"uuid": "org-1"},
+        tokenScope=SECRET,
+        codeVerifier=SECRET,
+        oauthState=SECRET,
+        accessToken=SECRET,
+        bridgeDisplayName="laptop",
+    )
+    storage(
+        os.path.join(main, "Profile 1"),
+        accountUuid=UUID_B,
+        tokenScope=SECRET,
+        lastAuthFailureReason="session_expired",
+    )
+    write(
+        os.path.join(home, ".claude.json"),
+        {"oauthAccount": {"accountUuid": UUID_A, "emailAddress": "a@example.invalid"}},
+    )
+    write(
+        os.path.join(
+            main,
+            "Default",
+            "IndexedDB",
+            "https_claude.ai_0.indexeddb.leveldb",
+            "000003.log",
+        ),
+        log_file(
+            {
+                # The account's own email sits next to its UUID at the very
+                # start of the value; another record's email follows later.
+                b"k": b'o"\x04uuid"\x24'
+                + UUID_B.encode()
+                + b'"\x0demail_address"\x11b@example.invalid'
+                + b'"'
+                + b" " * 300
+                + b'"\x05email"\x15wrong@example.invalid{'
+            }
+        ),
+    )
+    # Files this tool cannot make sense of: one directory is reported as an
+    # error, the other read as far as it goes.
+    write(
+        os.path.join(config, "broken", "Local State"),
+        {"profile": {"info_cache": {"Default": None}}},
+    )
+    odd = os.path.join(config, "odd")
+    user_data_dir(odd, {"Default": ({"name": 5}, extension(disable_reasons=[]))})
+    storage(
+        os.path.join(odd, "Default"), accountUuid=5, tokenOrg="x", tokenScope=SECRET
+    )
+    user_data_dir(
+        os.path.join(home, "elsewhere-real"), {"Default": ({"name": "moved"}, {})}
+    )
+    os.symlink(os.path.join(home, "elsewhere-real"), os.path.join(config, "linked"))
+    write(os.path.join(config, "Electron App", "Local State"), {"os_crypt": {}})
+    write(os.path.join(config, "Electron App", "Preferences"), {})
+    write(os.path.join(config, "headless", "Local State"), {"os_crypt": {}})
+    write(os.path.join(config, "headless", "Default", "Preferences"), {})
+    for where in (
+        "chrome/work",
+        ".local/share/usage/accounts/x/chrome",
+        ".local/state/ext/profile",
+        ".cache/pw/mcp-chrome-1",
+        "src/repo/tmp/chrome-profile",
+        ".local/share/a/b/c/d/too-deep",
+    ):
+        user_data_dir(os.path.join(home, where), {"Default": ({"name": where}, {})})
+
+
+def build_proc(proc, home):
+    def process(pid, exe, cmdline):
+        os.makedirs(os.path.join(proc, pid))
+        os.symlink(exe, os.path.join(proc, pid, "exe"))
+        os.symlink(home, os.path.join(proc, pid, "cwd"))
+        write(os.path.join(proc, pid, "cmdline"), cmdline)
+        write(os.path.join(proc, pid, "environ"), f"HOME={home}\0DISPLAY=:7\0")
+
+    work = os.path.join(home, "chrome", "work")
+    write(os.path.join(work, "DevToolsActivePort"), "41000\n/devtools/browser/x\n")
+    process("100", "/opt/google/chrome/chrome", "/opt/google/chrome/chrome")
+    # A later `chrome URL` hands its URL over and exits; it is not the root.
+    process(
+        "150",
+        "/opt/google/chrome/chrome",
+        "/opt/google/chrome/chrome https://example.invalid/",
+    )
+    process(
+        "600",
+        "/opt/google/chrome/chrome",
+        "/opt/google/chrome/chrome\0--user-data-dir=chrome/relative\0https://example.invalid/\0",
+    )
+    process(
+        "101",
+        "/opt/google/chrome/chrome",
+        "/opt/google/chrome/chrome --type=renderer --user-data-dir=/nowhere",
+    )
+    process(
+        "200",
+        "/opt/google/chrome/chrome (deleted)",
+        f"/opt/google/chrome/chrome --remote-debugging-port=0 --user-data-dir={work} about:blank",
+    )
+    process(
+        "300",
+        "/usr/lib/chromium/chromium",
+        "/usr/lib/chromium/chromium\0--user-data-dir=/elsewhere/x\0",
+    )
+    process("400", "/usr/bin/python3", "python3 --user-data-dir=/not/a/browser")
+    process("500", "/somewhere/chrome", "/somewhere/chrome")
+
+
+def test_report():
+    home = tempfile.mkdtemp(dir=TMP)
+    proc = os.path.join(home, "proc")
+    saved = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME")}
+    os.environ["HOME"] = home
+    os.environ.pop("XDG_CONFIG_HOME", None)
+    try:
+        build_home(home)
+        build_proc(proc, home)
+        running = cp.running_browsers(proc)
+        check(
+            "running: browsers by user-data-dir, children and non-browsers skipped",
+            {
+                u.replace(home, "~"): (b["pid"], b["cdp_port"], b["display"])
+                for u, b in running.items()
+            },
+            {
+                "~/.config/google-chrome": (100, None, "DISPLAY=:7"),
+                "~/chrome/work": (200, "41000", "DISPLAY=:7"),
+                "/elsewhere/x": (300, None, "DISPLAY=:7"),
+                "?unknown-default-for:/somewhere/chrome:500": (500, None, "DISPLAY=:7"),
+                "~/chrome/relative": (600, None, "DISPLAY=:7"),
+            },
+        )
+
+        def found(**kw):
+            return [u.replace(home, "~") for u in cp.user_data_dirs({}, **kw)]
+
+        default = [
+            "~/.config/Electron App",
+            "~/.config/broken",
+            "~/.config/google-chrome",
+            "~/.config/headless",
+            "~/.config/odd",
+            "~/.local/share/usage/accounts/x/chrome",
+            "~/.local/state/ext/profile",
+            "~/chrome/work",
+            "~/elsewhere-real",  # reached through the ~/.config/linked symlink
+        ]
+        check("discovery: default roots, depth limited", found(), default)
+        check(
+            "discovery: --cache",
+            found(cache=True),
+            sorted(default + ["~/.cache/pw/mcp-chrome-1"]),
+        )
+        check(
+            "discovery: --scan",
+            found(scan=[os.path.join(home, "src")]),
+            sorted(default + ["~/src/repo/tmp/chrome-profile"]),
+        )
+        check(
+            "discovery: --scan of a user-data-dir itself",
+            found(scan=[os.path.join(home, "src", "repo", "tmp", "chrome-profile")]),
+            sorted(default + ["~/src/repo/tmp/chrome-profile"]),
+        )
+
+        real_running, cp.running_browsers = cp.running_browsers, lambda: running
+        try:
+            report = cp.collect()
+            out = io.StringIO(run("--web-logins"))
+            markdown, as_json = run("--format", "markdown"), run("--json")
+        finally:
+            cp.running_browsers = real_running
+        check("json: main() prints the same report", json.loads(as_json), report)
+        check(
+            "markdown: a header, a rule and one line per existing profile",
+            [line.count("|") for line in markdown.split("\n\n")[0].splitlines()],
+            [12]
+            * (
+                2
+                + sum(
+                    p["exists"] for d in report["user_data_dirs"] for p in d["profiles"]
+                )
+            ),
+        )
+        check(
+            "errors: an unreadable profile is reported, not fatal",
+            (
+                [
+                    (str(e["user_data_dir"]).replace(home, "~"), e["error"])
+                    for e in report["errors"]
+                ],
+                "Could not read" in out.getvalue(),
+            ),
+            (
+                [
+                    (
+                        "~/.config/broken",
+                        "Default: its info_cache entry is not an object",
+                    )
+                ],
+                True,
+            ),
+        )
+        odd = {
+            d["user_data_dir"].replace(home, "~"): d for d in report["user_data_dirs"]
+        }["~/.config/odd"]["profiles"][0]
+        check(
+            "errors: wrong-typed name, account and org are dropped",
+            (
+                odd["name"],
+                odd["claude_extension"]["account_uuid"],
+                odd["claude_extension"]["org_uuid"],
+            ),
+            (None, None, None),
+        )
+        dirs = {
+            d["user_data_dir"].replace(home, "~"): d for d in report["user_data_dirs"]
+        }
+        check(
+            "report: Electron app left out, headless dir kept, running-only dir has no profile list",
+            (sorted(dirs), sorted(report["unmatched_running"])),
+            (
+                sorted(set(default) - {"~/.config/Electron App"}),
+                [
+                    "/elsewhere/x",
+                    os.path.join(home, "chrome", "relative"),
+                    "?unknown-default-for:/somewhere/chrome:500",
+                ],
+            ),
+        )
+        main = {p["dir"]: p for p in dirs["~/.config/google-chrome"]["profiles"]}
+        check(
+            "report: sign-in, sync, windows, web logins",
+            [
+                (
+                    p["exists"],
+                    p["chrome_signin"],
+                    p["sync"],
+                    p["windows_open"],
+                    p["web_accounts"],
+                )
+                for p in main.values()
+            ],
+            [
+                (True, "main@example.invalid", True, True, ["web@example.invalid"]),
+                (True, "second@example.invalid", False, False, []),
+                (True, None, None, False, []),
+                (False, None, None, False, []),
+            ],
+        )
+        check(
+            "report: a dir with no browser has no open windows",
+            (
+                dirs["~/.local/state/ext/profile"]["running"],
+                dirs["~/chrome/work"]["running"]["pid"],
+            ),
+            (None, 200),
+        )
+        ext = {d: p["claude_extension"] for d, p in main.items()}
+        check(
+            "extension: enabled, disabled (reasons), disabled (legacy state), missing",
+            [(e["installed"], e.get("enabled")) for e in ext.values()],
+            [(True, True), (True, False), (True, False), (False, None)],
+        )
+        check(
+            "extension: account, sign-in state, email from ~/.claude.json and from site data",
+            [
+                (
+                    e["version"],
+                    e["signed_in"],
+                    e["auth_failure"],
+                    e["account_email"],
+                    e["email_source"],
+                    e["browser_name"],
+                )
+                for e in (ext["Default"], ext["Profile 1"])
+            ],
+            [
+                ("1.2.3", True, None, "a@example.invalid", "~/.claude.json", "laptop"),
+                (
+                    "1.2.3",
+                    False,
+                    "session_expired",
+                    "b@example.invalid",
+                    "claude.ai site data",
+                    None,
+                ),
+            ],
+        )
+        check(
+            "extension: installed but never opened has no account",
+            ext["Profile 2"].get("account_uuid"),
+            None,
+        )
+        check(
+            "table: an email matched from site data is marked as a guess, one from ~/.claude.json is not",
+            [
+                text in out.getvalue()
+                for text in (
+                    " ~b@example.invalid",
+                    " a@example.invalid",
+                    "~a@example.invalid",
+                )
+            ],
+            [True, True, False],
+        )
+        lines = out.getvalue().split("\n\n")[0].splitlines()
+        check(
+            "table: every line the same width",
+            len({cp.width(line) for line in lines}),
+            1,
+        )
+        check(
+            "table: stale profile left out and counted",
+            ("Gone" in out.getvalue(), "1 profile(s) listed" in out.getvalue()),
+            (False, True),
+        )
+        check(
+            "secrets: nothing from the extension's token storage in any output",
+            [SECRET in text for text in (out.getvalue(), markdown, as_json)],
+            [False] * 3,
+        )
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+if __name__ == "__main__":
+    os.makedirs(os.path.join(os.path.dirname(HERE), "tmp"), exist_ok=True)
+    TMP = tempfile.mkdtemp(
+        prefix="test-chrome-profiles-", dir=os.path.join(os.path.dirname(HERE), "tmp")
+    )
+    try:
+        test_parse_cmdline()
+        test_leveldb()
+        test_report()
+        test_hostile()
+    finally:
+        shutil.rmtree(TMP)
+    print(f"\n{len(FAILED)} failed" if FAILED else "\nall passed")
+    sys.exit(1 if FAILED else 0)
