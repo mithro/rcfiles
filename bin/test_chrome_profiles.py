@@ -13,6 +13,7 @@ a minimal table, plain and Snappy-wrapped.
 """
 
 import contextlib
+import glob
 import importlib.util
 import io
 import json
@@ -1307,6 +1308,333 @@ def test_password_store_hostile():
         )
 
 
+LOCK_HOST = "test-host-01"  # hyphens, as real hostnames have
+
+
+def test_singleton_lock():
+    home = tempfile.mkdtemp(dir=TMP)
+    proc = os.path.join(home, "proc")
+    chrome = os.path.join(home, "chrome")
+
+    def process(pid, exe, cmdline, status="", fds=True):
+        os.makedirs(os.path.join(proc, pid, "fd") if fds else os.path.join(proc, pid))
+        os.symlink(exe, os.path.join(proc, pid, "exe"))
+        os.symlink(home, os.path.join(proc, pid, "cwd"))
+        write(os.path.join(proc, pid, "cmdline"), cmdline)
+        write(os.path.join(proc, pid, "environ"), f"HOME={home}\0")
+        write(os.path.join(proc, pid, "status"), f"Name:\tx\n{status}")
+
+    def browser(pid, name, status=""):
+        exe = "/opt/google/chrome/chrome"
+        udd = os.path.join(chrome, name)
+        process(pid, exe, f"{exe}\0--user-data-dir={udd}\0", status)
+
+    def directory(name, target=None):
+        udd = os.path.join(chrome, name)
+        user_data_dir(udd, {"Default": ({"name": name}, {})})
+        if target is not None:
+            os.symlink(target, os.path.join(udd, "SingletonLock"))
+        return udd
+
+    directory("none")
+    directory("live", f"{LOCK_HOST}-100")
+    directory("dead", f"{LOCK_HOST}-999")
+    directory("reused", f"{LOCK_HOST}-400")
+    # Pid 100 is a live browser here, which says nothing about another host.
+    directory("otherhost", "other-host-100")
+    directory("nolock")
+    directory("mismatch", f"{LOCK_HOST}-201")
+    directory("sandboxed", f"{LOCK_HOST}-2")
+    directory("garbage", "garbage")
+    write(os.path.join(directory("file"), "SingletonLock"), f"{LOCK_HOST}-100")
+    browser("100", "live")
+    browser("200", "mismatch")
+    browser("300", "nolock")
+    process("400", "/usr/bin/python3", "python3\0")
+    # A browser in its own pid namespace names its inner pid in the lock.
+    browser("500", "sandboxed", "NSpid:\t500\t2\n")
+    # A browser this tool does not know by name: the kernel says it is there.
+    held = directory("held", f"{LOCK_HOST}-700")
+    process("700", "/opt/other/browser", "/opt/other/browser\0")
+    os.symlink("/dev/null", os.path.join(proc, "700", "fd", "0"))
+    os.symlink(
+        os.path.join(held, "Default", "LOCK"), os.path.join(proc, "700", "fd", "5")
+    )
+    # The pid went to a child of the very browser on the directory.
+    child = directory("child", f"{LOCK_HOST}-801")
+    browser("800", "child")
+    process(
+        "801", "/opt/google/chrome/chrome", "/opt/google/chrome/chrome --type=renderer"
+    )
+    # Another user's process: it exists, and nothing about it can be read.
+    directory("hidden", f"{LOCK_HOST}-410")
+    process("410", "/usr/bin/python3", "python3\0", fds=False)
+    # A known browser on the directory, and the lock names another program
+    # with a file open there: that is a mismatch, not a second holder.
+    both = directory("heldbrowser", f"{LOCK_HOST}-610")
+    browser("600", "heldbrowser")
+    process("610", "/usr/bin/sqlite3", "sqlite3\0")
+    os.symlink(
+        os.path.join(both, "Default", "LOCK"), os.path.join(proc, "610", "fd", "5")
+    )
+    # Link text is whatever its author wrote.
+    directory("hostile", "x\nFORGED NOTE\x1b[2J\x07 | `c` <b>-9")
+    os.symlink(
+        os.path.join(child, "Default", "LOCK"), os.path.join(proc, "801", "fd", "5")
+    )
+
+    running = cp.running_browsers(proc)
+
+    def lock(name, **kw):
+        udd = os.path.join(chrome, name)
+        kw.setdefault("hostname", LOCK_HOST)
+        return cp.singleton_lock(udd, running.get(udd), proc, **kw)
+
+    def brief(name, **kw):
+        got = lock(name, **kw)
+        return got["state"], got["hostname"], got["pid"], got["pid_alive"]
+
+    check(
+        "lock: none",
+        (brief("none"), lock("none")["target"]),
+        (("none",) + (None,) * 3, None),
+    )
+    check(
+        "lock: live, names the browser found on the directory",
+        (brief("live"), lock("live")["target"]),
+        (("live", LOCK_HOST, 100, True), f"{LOCK_HOST}-100"),
+    )
+    check("lock: stale, pid dead", brief("dead"), ("stale", LOCK_HOST, 999, False))
+    check(
+        "lock: stale, pid reused by something that is not a browser here",
+        (brief("reused"), "/usr/bin/python3" in lock("reused")["detail"]),
+        (("stale", LOCK_HOST, 400, True), True),
+    )
+    check(
+        "lock: another host's pid is not judged",
+        brief("otherhost"),
+        ("other_host", "other-host", 100, None),
+    )
+    check(
+        "lock: hostname with hyphens splits at the last one",
+        brief("otherhost", hostname="other-host"),
+        ("stale", "other-host", 100, True),
+    )
+    check(
+        "lock: browser running with no lock",
+        brief("nolock"),
+        ("missing", None, None, None),
+    )
+    check(
+        "lock: browser running, lock names a different pid",
+        (brief("mismatch"), "pid 200" in lock("mismatch")["detail"]),
+        (("mismatch", LOCK_HOST, 201, False), True),
+    )
+    check(
+        "lock: live through the browser's pid namespace",
+        brief("sandboxed"),
+        ("live", LOCK_HOST, 2, True),
+    )
+    check(
+        "lock: held by a running process with files open in the directory",
+        (brief("held"), "/opt/other/browser" in lock("held")["detail"]),
+        (("held", LOCK_HOST, 700, True), True),
+    )
+    check(
+        "lock: pid reused by a child of the browser on the directory",
+        brief("child"),
+        ("mismatch", LOCK_HOST, 801, True),
+    )
+    check(
+        "lock: a running pid that cannot be inspected is not called stale",
+        (brief("hidden"), "could not be inspected" in lock("hidden")["detail"]),
+        (("held", LOCK_HOST, 410, True), True),
+    )
+    detail = lock("heldbrowser")["detail"]
+    check(
+        "lock: a known browser plus another holder is a mismatch naming both",
+        (brief("heldbrowser"), "pid 600" in detail, "pid 610" in detail),
+        (("mismatch", LOCK_HOST, 610, True), True, True),
+    )
+    check(
+        "lock: regular file is malformed",
+        brief("file"),
+        ("malformed", None, None, None),
+    )
+    targets = ["garbage", "-100", f"{LOCK_HOST}-", f"{LOCK_HOST}-abc", f"{LOCK_HOST}-0"]
+    got = []
+    for n, target in enumerate(targets):
+        directory(f"garbage{n}", target)
+        made = lock(f"garbage{n}")
+        got.append((made["state"], made["target"], made["pid"]))
+    check(
+        "lock: link that is not <hostname>-<pid> is malformed",
+        got,
+        [("malformed", t, None) for t in targets],
+    )
+    directory("bytes", os.fsdecode(b"\xff\xfe-12"))
+    lock("bytes")["target"].encode("utf-8")  # must be printable
+    check("lock: undecodable link target", brief("bytes")[0], "other_host")
+
+    def refuse(path):
+        raise PermissionError(13, "Permission denied", path)
+
+    real_readlink, os.readlink = os.readlink, refuse
+    try:
+        unreadable = lock("live")
+    finally:
+        os.readlink = real_readlink
+    check(
+        "lock: unreadable",
+        (unreadable["state"], "Permission denied" in unreadable["detail"]),
+        ("unreadable", True),
+    )
+    # The default hostname is this machine's, whatever it is.
+    here = directory("here", f"{cp.socket.gethostname()}-999")
+    check(
+        "lock: hostname defaults to this machine's",
+        cp.singleton_lock(here, None, proc)["state"],
+        "stale",
+    )
+    shutil.rmtree(here)
+
+    def snapshot():
+        seen = {}
+        for path in glob.glob(os.path.join(chrome, "*", "SingletonLock")):
+            st = os.lstat(path)
+            if os.path.islink(path):
+                content = os.readlink(path)
+            else:
+                with open(path) as f:
+                    content = f.read()
+            seen[path] = (content, st.st_ino, st.st_mtime_ns, st.st_mode)
+        return seen
+
+    def run(*argv):
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            sys.argv = ["chrome-profiles.py", *argv]
+            cp.main()
+        return text.getvalue()
+
+    def fake_lock(udd, found):
+        return real_lock(udd, found, proc, LOCK_HOST)
+
+    saved = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME")}
+    os.environ["HOME"] = home
+    os.environ.pop("XDG_CONFIG_HOME", None)
+    real_running, cp.running_browsers = cp.running_browsers, lambda: running
+    real_lock = cp.singleton_lock
+    cp.singleton_lock = fake_lock
+    before = snapshot()
+    try:
+        table, markdown = run(), run("--format", "markdown")
+        report = json.loads(run("--json"))
+    finally:
+        cp.running_browsers, cp.singleton_lock = real_running, real_lock
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    states = {
+        os.path.basename(d["user_data_dir"]): d["singleton_lock"]["state"]
+        for d in report["user_data_dirs"]
+    }
+    check(
+        "lock: every lock is still there, unchanged, after all three outputs",
+        (snapshot() == before, len(before), len(states)),
+        (True, 19, 21),
+    )
+    check(
+        "lock: json has a singleton_lock per user-data-dir",
+        (
+            {k: v for k, v in states.items() if not k.startswith("garbage")},
+            sorted(report["user_data_dirs"][0]["singleton_lock"]),
+        ),
+        (
+            {
+                "none": "none",
+                "live": "live",
+                "dead": "stale",
+                "reused": "stale",
+                "otherhost": "other_host",
+                "nolock": "missing",
+                "mismatch": "mismatch",
+                "sandboxed": "live",
+                "held": "held",
+                "hidden": "held",
+                "heldbrowser": "mismatch",
+                "hostile": "other_host",
+                "child": "mismatch",
+                "file": "malformed",
+                "bytes": "other_host",
+            },
+            ["detail", "hostname", "pid", "pid_alive", "state", "target"],
+        ),
+    )
+
+    def cell(text, name, sep):
+        """The running column of the row naming chrome/<name>."""
+        rows = [r.strip(sep).split(sep) for r in text.splitlines() if sep in r]
+        (row,) = [r for r in rows if r[0].strip(" `") == f"~/chrome/{name}"]
+        return row[3].strip()
+
+    want = {
+        "none": "no",
+        "live": "pid 100",
+        "sandboxed": "pid 500",
+        "dead": "no, STALE LOCK",
+        "reused": "no, STALE LOCK",
+        "otherhost": "no, lock: other host",
+        "nolock": "pid 300, NO LOCK",
+        "mismatch": "pid 200, LOCK MISMATCH",
+        "child": "pid 800, LOCK MISMATCH",
+        "held": "no, lock held",
+        "file": "no, lock malformed",
+    }
+    for kind, text, sep in (("table", table, "│"), ("markdown", markdown, "|")):
+        check(
+            f"lock: {kind} flags it in the running column, and only when abnormal",
+            {name: cell(text, name, sep) for name in want},
+            want,
+        )
+        notes = text.split("\n\n", 1)[1].splitlines()
+        check(
+            f"lock: {kind} has one note per abnormal lock, none for a normal one",
+            sorted(n.split(":")[0].rpartition("/")[2] for n in notes),
+            sorted(k for k, v in states.items() if v not in ("none", "live")),
+        )
+        check(
+            f"lock: {kind} does not offer to clean anything",
+            [w for w in ("remov", "delet", "clean", "unlink") if w in text.lower()],
+            [],
+        )
+    check(
+        "lock: link text cannot add a line or reach the terminal raw",
+        [
+            (
+                "\x1b" in text or "\x07" in text,
+                [n for n in text.splitlines() if n.startswith("FORGED")],
+                "x FORGED NOTE [2J" in text,
+            )
+            for text in (table, markdown)
+        ],
+        [(False, [], True)] * 2,
+    )
+    check(
+        "lock: table lines still all the same width",
+        len({cp.width(line) for line in table.split("\n\n")[0].splitlines()}),
+        1,
+    )
+    check(
+        "lock: note says what the lock names and why it is stale",
+        "\n".join(n for n in table.splitlines() if n.startswith("~/chrome/dead:")),
+        f"~/chrome/dead: SingletonLock is stale: it names {LOCK_HOST}-999, "
+        "and pid 999 is not running.",
+    )
+
+
 if __name__ == "__main__":
     os.makedirs(os.path.join(os.path.dirname(HERE), "tmp"), exist_ok=True)
     TMP = tempfile.mkdtemp(
@@ -1319,6 +1647,7 @@ if __name__ == "__main__":
         test_hostile()
         test_password_store()
         test_password_store_hostile()
+        test_singleton_lock()
     finally:
         shutil.rmtree(TMP)
     print(f"\n{len(FAILED)} failed" if FAILED else "\nall passed")
