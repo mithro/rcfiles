@@ -17,9 +17,11 @@ import importlib.util
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -44,6 +46,26 @@ def case(name, ok, detail=""):
         FAILED.append(name)
 
 
+DESKTOP_FILES = [
+    "claude-code-sessions/acct/org/local_1.json",
+    "claude_desktop_config.json",
+    "config.json",
+    "Cookies",
+    "Cookies-journal",
+    "Cache/x",
+    "Code Cache/js/x",
+    "Local Storage/leveldb/000003.log",
+    "claude-code/2.1.325/claude",
+    "vm_bundles/claudevm.bundle/sessiondata.img",
+    "declarative.db",
+    "top.lock",
+    "top.tmp",
+    "scratch-workspaces/a/uv.lock",
+    "scratch-workspaces/a/x.tmp",
+    "dir.tmp/x",
+]
+
+
 def make_tree(root: pathlib.Path):
     """A home-like tree: a projects dir with one real and one symlinked project."""
     projects = root / "claude" / "projects"
@@ -55,38 +77,18 @@ def make_tree(root: pathlib.Path):
     (projects / "-home-linked").symlink_to(other)
     (projects / "odd[name]").mkdir()
     (root / "claude" / "history.jsonl").write_text("history\n")
-    # A Claude Desktop config dir: session state, caches, bundled binaries and
-    # credentials (names as found in ~/.config/Claude). All of it is wanted.
+    # A Claude Desktop config dir. Every file must arrive, whatever its name.
     desktop = root / "desktop"
-    for d in ("claude-code-sessions/acct/org", "Code Cache/js", "claude-code/2.1.325"):
-        (desktop / d).mkdir(parents=True)
-    (desktop / "claude-code-sessions/acct/org/local_1.json").write_text("{}\n")
-    (desktop / "claude_desktop_config.json").write_text("{}\n")
-    (desktop / "Code Cache/js/x").write_text("cache\n")
-    (desktop / "claude-code/2.1.325/claude").write_text("binary\n")
-    (desktop / "config.json").write_text('{"oauth:tokenCache": "secret"}\n')
-    (desktop / "Cookies").write_text("cookies\n")
-    # A top-level entry linked to another volume is sent as its contents.
-    elsewhere = root / "elsewhere-local-storage"
-    elsewhere.mkdir()
-    (elsewhere / "leveldb").write_text("session token\n")
-    (desktop / "Local Storage").symlink_to(elsewhere)
-    # Take the desktop filters from the real SOURCES so a broken wiring there
-    # is caught; only the path is swapped for the test tree.
-    desktop_filters = next(f for _s, n, f in csb.SOURCES if n == "claude-desktop")
-    # A source with top-level excludes, for the filter mechanism itself.
-    filtered = root / "filtered"
-    (filtered / "Cache").mkdir(parents=True)
-    (filtered / "Cache/x").write_text("cache\n")
-    (filtered / "sub/Cache").mkdir(parents=True)
-    (filtered / "sub/Cache/keep").write_text("kept\n")
-    (filtered / "Linked dir").symlink_to(elsewhere)
+    for name in DESKTOP_FILES:
+        f = desktop / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(f"content of {name}\n")
+        f.chmod(0o600)
     return [
-        (str(projects), "projects", []),
-        (str(root / "claude" / "history.jsonl"), "history.jsonl", []),
-        (str(root / "claude" / "todos"), "todos", []),
-        (str(desktop), "claude-desktop", desktop_filters),
-        (str(filtered), "filtered", ["--exclude=/Cache", "--exclude=/Linked*"]),
+        (str(projects), "projects"),
+        (str(root / "claude" / "history.jsonl"), "history.jsonl"),
+        (str(root / "claude" / "todos"), "todos"),
+        (str(desktop), "claude-desktop"),
     ]
 
 
@@ -120,11 +122,6 @@ def test_plan_shapes():
             by_dest["tim@host:./"][2].endswith("/history.jsonl"),
         )
         case(
-            "an excluded symlinked directory gets no separate job",
-            not any("Linked dir" in d for d in by_dest),
-            list(by_dest),
-        )
-        case(
             "a missing source is reported, not transferred",
             [j for j in jobs if j[2] is None] == [(sources[2][0], None, None, None)],
         )
@@ -153,6 +150,9 @@ def test_real_rsync_layout():
         dest.mkdir()
         for round_no in (1, 2):
             (root / "claude" / "history.jsonl").write_text("history\n" * round_no)
+            if round_no == 2:
+                (root / "desktop/top.lock").unlink()
+                shutil.rmtree(root / "claude/projects/-home-real")
             for _label, extra, src, dst in csb.plan_jobs(sources, f"{dest}/"):
                 if src is None:
                     continue
@@ -188,49 +188,113 @@ def test_real_rsync_layout():
             (dest / "history.jsonl").read_text() == "history\n" * 2,
         )
         desk = dest / "claude-desktop"
-        case(
-            "desktop session index copied",
-            (desk / "claude-code-sessions/acct/org/local_1.json").exists(),
-        )
-        case(
-            "desktop config copied",
-            (desk / "claude_desktop_config.json").exists(),
-        )
-        missing = [
+        bad = [
             n
-            for n in (
-                "Code Cache/js/x",
-                "claude-code/2.1.325/claude",
-                "config.json",
-                "Cookies",
-                "Local Storage/leveldb",
-            )
+            for n in DESKTOP_FILES
             if not (desk / n).is_file()
+            or (desk / n).read_text() != f"content of {n}\n"
+            or (desk / n).stat().st_mode & 0o777 != 0o600
         ]
-        case(
-            "desktop caches, binaries and credentials are backed up too",
-            not missing,
-            missing,
-        )
-        filt = dest / "filtered"
-        case(
-            "a top-level exclude leaves the entry out",
-            not (filt / "Cache").exists(),
-        )
-        case(
-            "an excluded name below the top level is kept",
-            (filt / "sub/Cache/keep").exists(),
-        )
-        case(
-            "an excluded symlinked directory is not sent",
-            not (filt / "Linked dir").exists()
-            and not (filt / "Linked dir").is_symlink(),
-        )
+        case("every desktop file arrives, with its mode, and stays", not bad, bad)
 
+
+def test_config():
     case(
-        "the real SOURCES send Claude Desktop unfiltered",
-        [f for _s, n, f in csb.SOURCES if n == "claude-desktop"] == [[]],
+        "SOURCES is exactly what must be backed up, Desktop last",
+        csb.SOURCES
+        == [
+            ("~/.claude/projects", "projects"),
+            ("~/.claude/history.jsonl", "history.jsonl"),
+            ("~/.claude/todos", "todos"),
+            ("~/.config/superpowers/conversation-archive", "conversation-archive"),
+            ("~/.config/Claude", "claude-desktop"),
+        ],
     )
+    case(
+        "RSYNC_OPTS has nothing that filters, deletes or truncates",
+        csb.RSYNC_OPTS
+        == [
+            "-a",
+            "--sparse",
+            "--partial-dir=.rsync-partial",
+            "--timeout=900",
+            "--stats",
+        ],
+    )
+    case("only 0 and 24 count as success", csb.RSYNC_OK == (0, 24))
+    case("ssh ignores the user's config", "-F /dev/null" in csb.SSH)
+
+
+# A stand-in rsync: logs its arguments, then fails or hangs as the test asks.
+FAKE_RSYNC = """#!/usr/bin/env python3
+import os, sys, time
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+if os.environ["FAKE_MODE"] == "hang":
+    time.sleep(60)
+sys.exit(23 if os.environ["FAKE_MODE"] == "fail" else 0)
+"""
+
+
+def test_main_outcomes():
+    """Run the real script with a stand-in rsync: what state does each ending leave?"""
+    if socket.gethostname().split(".")[0] == "big-storage":
+        # main() copies locally there, so this would touch the real /backups.
+        print("skip main() outcomes: this is the backup server")
+        return
+    for mode in ("ok", "fail", "hang", "nokey"):
+        with tempfile.TemporaryDirectory(dir=HERE) as td:
+            home = pathlib.Path(td)
+            (home / "bin").mkdir()
+            fake = home / "bin/rsync"
+            fake.write_text(FAKE_RSYNC)
+            fake.chmod(0o755)
+            (home / ".claude/projects").mkdir(parents=True)
+            if mode != "nokey":
+                (home / ".ssh/keys").mkdir(parents=True)
+                (home / ".ssh/keys/claude-sessions-backup").write_text("")
+            state = home / "state/claude-sessions-backup"
+            log = home / "log"
+            env = {
+                **os.environ,
+                "HOME": td,
+                "XDG_STATE_HOME": str(home / "state"),
+                "PATH": f"{home}/bin:{os.environ['PATH']}",
+                "FAKE_LOG": str(log),
+                "FAKE_MODE": mode,
+            }
+            state.mkdir(parents=True)
+            (state / "last-success").write_text("2026-01-01T00:00:00Z\n")
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "claude-sessions-backup.py")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if mode == "hang":
+                deadline = time.monotonic() + 20
+                while not log.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                proc.terminate()
+            out, _ = proc.communicate(timeout=30)
+            want = {"ok": 0, "fail": 1, "hang": 143, "nokey": 2}[mode]
+            case(f"{mode}: exit status {want}", proc.returncode == want, out)
+            calls = log.read_text() if log.exists() else ""
+            case(
+                f"{mode}: marker sent only after success",
+                (".last-backup" in calls) == (mode == "ok"),
+                calls,
+            )
+            warning = state / "warning"
+            stale = (
+                warning.exists() and "last succeeded 2026-01-01" in warning.read_text()
+            )
+            case(f"{mode}: warning shown only on failure", stale == (mode != "ok"), out)
+            case(
+                f"{mode}: failing-since recorded only on failure",
+                (state / "failing-since").exists() == (mode != "ok"),
+            )
 
 
 def test_stale_machines():
@@ -311,6 +375,8 @@ if __name__ == "__main__":
     test_plan_shapes()
     test_escape()
     test_real_rsync_layout()
+    test_config()
+    test_main_outcomes()
     test_stale_machines()
     test_update_state()
     if FAILED:

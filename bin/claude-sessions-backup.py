@@ -17,21 +17,34 @@ sessions and already land in ~/.claude/projects. ~/.config/Claude holds what
 the app adds on top: the session index (claude-code-sessions/: titles, cwd,
 cliSessionId, starred/archived), Cowork state (local-agent-mode-sessions/),
 scratch workspaces, git-shadow refs, claude_desktop_config.json (MCP servers,
-preferences) and logs. It is sent whole, deliberately including login state
-(config.json's oauth:tokenCache, Cookies, Local Storage, ...), caches and the
-bundled Claude Code binaries: backing up too much is preferred to missing
-something, and the destination is as private as the source.
+preferences) and logs. Nothing in it is excluded: login state (config.json's
+oauth:tokenCache, Cookies, ...), caches, VM images and bundled binaries are all
+sent, because backing up too much is preferred to missing something. Symlinks
+are sent as links, except top-level links to directories (see plan_jobs).
 
-On big-storage itself this is a local copy; everywhere else it is rsync over ssh using the dedicated key
-~/.ssh/keys/claude-sessions-backup, which big-storage's authorized_keys pins
-with rrsync to that one directory (so a leaked key can only touch its own
-machine's backup). Run hourly by claude-sessions-backup.timer.
+The copies hold login tokens, and modes are preserved, so privacy on the server
+relies on each claude-sessions directory being 0700. Cookies may be encrypted
+with a login-keyring key, which is not backed up.
+
+On big-storage itself this is a local copy; everywhere else it is rsync over
+ssh using the dedicated key ~/.ssh/keys/claude-sessions-backup, which
+big-storage's authorized_keys pins with rrsync to that one directory (so a
+leaked key can only touch its own machine's backup). Run hourly by
+claude-sessions-backup.timer.
 
 Why no --delete: Claude Code's cleanupPeriodDays sweep deletes local
 transcripts; the whole point of this backup is that those deletions do NOT
-propagate. Transcripts are append-only, so a plain mirror is enough.
+propagate. Only one version of each file is kept, though. Transcripts are
+append-only, so that is enough for them; Desktop's databases, config and VM
+images are rewritten in place, may be caught mid-write, and a bad local copy
+replaces the good one on the next run.
 
-Staleness: every run rewrites ~/.local/state/claude-sessions-backup/warning,
+Restoring Desktop databases: because nothing is deleted, a -journal, -wal or
+-shm file the app has since removed can still be present and corrupt the newer
+database beside it. Work on a copy and compare timestamps before opening it.
+
+Staleness: every run, including a failed or terminated one, rewrites
+~/.local/state/claude-sessions-backup/warning,
 which bash/include/claude-sessions-backup prints at shell start. It is empty
 while backups are fresh; it names this machine when its last full success is
 older than STALE_AFTER, and on big-storage it also names every other machine
@@ -40,10 +53,10 @@ failed hourly and only the journal knew.)
 """
 
 import datetime
-import fnmatch
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -69,26 +82,25 @@ LABELS = {
     "tim-yoga": "tim-yoga.welland.mithis.com",
 }
 
-# (source, name under claude-sessions/, extra rsync filter options). Whether a
-# source is a directory or a file is decided when it is looked at; see
-# plan_jobs() for how each is sent. Filters are for excluding top-level
-# entries (--exclude=/name); none is used now, by choice: an exclude that
-# turns out to have covered something valuable is found only when it is
-# needed, so everything is sent, credentials and caches included.
+# (source, name under claude-sessions/). Whether a source is a directory or a
+# file is decided when it is looked at; see plan_jobs() for how each is sent.
+# Desktop stays last: it is by far the largest, and transcripts matter more.
 SOURCES = [
-    ("~/.claude/projects", "projects", []),
-    ("~/.claude/history.jsonl", "history.jsonl", []),
-    ("~/.claude/todos", "todos", []),
-    ("~/.config/superpowers/conversation-archive", "conversation-archive", []),
-    ("~/.config/Claude", "claude-desktop", []),
+    ("~/.claude/projects", "projects"),
+    ("~/.claude/history.jsonl", "history.jsonl"),
+    ("~/.claude/todos", "todos"),
+    ("~/.config/superpowers/conversation-archive", "conversation-archive"),
+    ("~/.config/Claude", "claude-desktop"),
 ]
 
+# No excludes. --partial-dir rather than --partial: on an interrupted run,
+# --partial replaces the complete copy on the server with the truncated new one.
+# Not --inplace, for the same reason. --sparse: VM images are mostly holes.
 RSYNC_OPTS = [
     "-a",
-    "--partial",
+    "--sparse",
+    "--partial-dir=.rsync-partial",
     "--timeout=900",
-    "--exclude=*.tmp",
-    "--exclude=*.lock",
     "--stats",
 ]
 # 24 = "some source files vanished": normal while sessions are being written.
@@ -143,36 +155,28 @@ def plan_jobs(sources, dest_prefix: str):
     (desktop keeps some projects in a second config dir and links them into
     ~/.claude/projects) is excluded from the main transfer and sent from its
     resolved path instead. `rsync -a` would copy the link, not the sessions,
-    and rrsync refuses the -L/-k options that would follow it. A linked entry
-    that the source's own top-level `--exclude=/pattern` filters match is not
-    followed: its separate job carries no filters, so following it would send
-    exactly what was excluded (e.g. a Cache or Local Storage linked elsewhere).
+    and rrsync refuses the -L/-k options that would follow it.
     """
     jobs = []
-    for src, name, filters in sources:
+    for src, name in sources:
         path = os.path.expanduser(src)
         if not os.path.exists(path):
             jobs.append((src, None, None, None))
             continue
         if not os.path.isdir(path):
-            jobs.append((src, list(filters), path, f"{dest_prefix}./"))
+            jobs.append((src, [], path, f"{dest_prefix}./"))
             continue
         real = os.path.realpath(path)
-        top_excludes = [
-            f[len("--exclude=/") :] for f in filters if f.startswith("--exclude=/")
-        ]
         linked = sorted(
             e.name
             for e in os.scandir(real)
-            if e.is_symlink()
-            and e.is_dir(follow_symlinks=True)
-            and not any(fnmatch.fnmatchcase(e.name, p) for p in top_excludes)
+            if e.is_symlink() and e.is_dir(follow_symlinks=True)
         )
         excludes = [f"--exclude=/{rsync_escape(n)}" for n in linked]
         jobs.append(
             (
                 f"{src}/",
-                [*filters, *excludes],
+                excludes,
                 f"{real}/",
                 f"{dest_prefix}{name}/",
             )
@@ -268,7 +272,8 @@ def main() -> int:
             )
             return 2
         dest_root = BACKUP_ROOT / label / "claude-sessions"
-        dest_root.mkdir(parents=True, exist_ok=True)
+        dest_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest_root.chmod(0o700)
         dest_prefix = f"{dest_root}/"
         rsync_base = ["rsync", *RSYNC_OPTS]
     else:
@@ -322,7 +327,8 @@ def main() -> int:
     elif local:
         (dest_root / ".last-backup").write_text(stamp)
     else:
-        with tempfile.TemporaryDirectory() as td:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=STATE_DIR) as td:
             marker = pathlib.Path(td) / ".last-backup"
             marker.write_text(stamp)
             r = subprocess.run(
@@ -342,11 +348,29 @@ def main() -> int:
     return 1 if failures else 0
 
 
+def run() -> int:
+    """main(), recording a failure however it ends (early return, crash, SIGTERM)."""
+
+    def terminated(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminated)
+    recorded = False
+    try:
+        code = main()
+        # 2 is a refusal before anything was sent; otherwise main() recorded it.
+        recorded = code != 2
+        return code
+    finally:
+        if not recorded:
+            update_state(False, datetime.datetime.now(datetime.UTC), [])
+
+
 if __name__ == "__main__":
     if shutil.which("rsync") is None:
         print("rsync not installed", file=sys.stderr)
         sys.exit(2)
     started = time.monotonic()
-    code = main()
+    code = run()
     print(f"  took {time.monotonic() - started:.0f}s")
     sys.exit(code)

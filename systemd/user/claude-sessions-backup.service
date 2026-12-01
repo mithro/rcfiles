@@ -18,4 +18,6 @@ Environment=SSH_AUTH_SOCK=
 Nice=10
 IOSchedulingClass=idle
 # A laptop off the network just fails this run; the timer retries next hour.
-TimeoutStartSec=1h
+# 12h because the first copy of Desktop's VM images takes hours on a slow link;
+# a stalled transfer is ended by rsync's own --timeout.
+TimeoutStartSec=12h
