@@ -128,6 +128,7 @@ import re
 import sqlite3
 import struct
 import sys
+import time
 import unicodedata
 import urllib.parse
 from collections import Counter
@@ -446,7 +447,7 @@ def start_time(proc):
 
 
 def running_browsers(proc_root="/proc"):
-    """{user-data-dir: {pid, exe, display, cdp_port}} for every Chrome browser process."""
+    """{user-data-dir: {pid, exe, password_store, display, cdp_port}} for every Chrome browser process."""
     candidates = []
     for proc in glob.glob(os.path.join(proc_root, "[0-9]*")):
         pid = int(os.path.basename(proc))
@@ -624,12 +625,13 @@ def describe(udd, running, errors):
                 continue
             profile["windows_open"] = bool(browser) and dirname in open_profiles
             profiles.append(profile)
+    store = password_store(udd, [p["dir"] for p in profiles if p["exists"]], browser)
+    for unreadable in store["unreadable"]:
+        problem(f"{unreadable['file']}: {unreadable['error']}")
     return {
         "user_data_dir": udd,
         "running": browser,
-        "password_store": password_store(
-            udd, [p["dir"] for p in profiles if p["exists"]], browser
-        ),
+        "password_store": store,
         "profiles": profiles,
     }
 
@@ -669,6 +671,9 @@ ENCRYPTED_COLUMNS = [
 ]
 
 
+QUERY_SECONDS = 2  # for one database; real ones answer in milliseconds
+
+
 def password_store_flag(opts):
     """The browser's --password-store= value, or None. `opts` is from parse_cmdline()."""
     # A space separated command line may have run a URL into the value.
@@ -684,13 +689,25 @@ def value_tags(path, table, column):
     or -shm file (plain mode=ro does create the last two for a WAL database).
     The price is that a browser writing at this moment can make the read fail
     or miss the newest rows, and rows still only in a -wal file are not seen.
+
+    The file is whatever was found on disk. A query that runs longer than
+    QUERY_SECONDS is interrupted (a "table" may be a view built to never end),
+    and the answer has at most one row per known tag.
     """
-    uri = "file:" + urllib.parse.quote(path) + "?mode=ro&immutable=1"
+    # As bytes: a path that is not UTF-8 cannot be quoted as text.
+    uri = "file:" + urllib.parse.quote(os.fsencode(path)) + "?mode=ro&immutable=1"
     con = sqlite3.connect(uri, uri=True)
+    deadline = time.monotonic() + QUERY_SECONDS
+    con.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+    known = ", ".join(f"x'{tag.hex()}'" for tag in STORE_BY_TAG)
     try:
+        # Names in [brackets], not "quotes": SQLite takes a quoted name it
+        # does not know for a string, and would count the rows of a table
+        # that has lost the column as untagged instead of failing.
         rows = con.execute(
-            f'SELECT CAST(substr("{column}", 1, 3) AS BLOB), COUNT(*)'
-            f' FROM "{table}" WHERE length("{column}") > 0 GROUP BY 1'
+            f"SELECT CASE WHEN tag IN ({known}) THEN tag ELSE x'' END, COUNT(*)"
+            f" FROM (SELECT CAST(substr([{column}], 1, 3) AS BLOB) AS tag"
+            f" FROM [{table}] WHERE length([{column}]) > 0) GROUP BY 1"
         ).fetchall()
     finally:
         con.close()
@@ -709,7 +726,8 @@ def password_store(udd, profile_dirs, browser):
                   found names that one store, "mixed" when they name several,
                   None when there are none (nothing is guessed)
     values        how many values name each store, plus "other" (untagged)
-    unreadable    [{"file", "error"}] for each database that could not be read
+    unreadable    [{"file", "error"}] for each database that could not be
+                  read; describe() also lists these in the report's "errors"
     disagreement  None, or why this directory needs a look: mixed data, or
                   data from another store than the flag asks for
     """
@@ -723,7 +741,8 @@ def password_store(udd, profile_dirs, browser):
                 values += value_tags(path, table, column)
             except FileNotFoundError:
                 continue
-            except (OSError, sqlite3.Error) as e:
+            except Exception as e:  # noqa: BLE001
+                # Whatever the file turned out to be, it costs only itself.
                 unreadable.append(
                     {
                         "file": os.path.join(dirname, rel),

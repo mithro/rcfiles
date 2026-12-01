@@ -1153,14 +1153,28 @@ def test_password_store():
                     for name, s in stores.items()
                     if s.get("unreadable")
                 },
-                report["errors"],
+                sorted(
+                    (os.path.basename(e["user_data_dir"]), e["error"].split(": ")[0])
+                    for e in report["errors"]
+                ),
+                [
+                    n
+                    for n in table.splitlines()
+                    if "Could not read" in n and "corrupt" in n
+                ]
+                != [],
             ),
             (
                 {
                     "corrupt": ["Default/Cookies", "Default/Login Data"],
                     "corrupt-in-part": ["Default/Cookies"],
                 },
-                [],
+                [
+                    ("corrupt", "Default/Cookies"),
+                    ("corrupt", "Default/Login Data"),
+                    ("corrupt-in-part", "Default/Cookies"),
+                ],
+                True,
             ),
         )
         header, groups, _ = cp.rows_for(report, False)
@@ -1224,6 +1238,75 @@ def test_password_store():
                 os.environ[k] = v
 
 
+def test_password_store_hostile():
+    """Databases in shapes Chrome would not write cost one file, not a directory."""
+    with fake_home(running={}) as home:
+        config = os.path.join(home, ".config")
+        # Chrome renamed the column: the rows must not be counted as untagged.
+        secrets_db(
+            os.path.join(config, "nocolumn", "Default", "Cookies"),
+            "cookies",
+            "renamed_value",
+            [b"v10" + CIPHERTEXT],
+        )
+        # A view that never ends where the table should be.
+        slow = os.path.join(config, "slow", "Default", "Cookies")
+        os.makedirs(os.path.dirname(slow))
+        con = sqlite3.connect(slow)
+        con.execute(
+            "CREATE VIEW cookies AS WITH RECURSIVE n(i) AS"
+            " (SELECT 1 UNION ALL SELECT i + 1 FROM n)"
+            " SELECT x'763130' AS encrypted_value FROM n"
+        )
+        con.commit()
+        con.close()
+        # A directory whose name is not UTF-8.
+        latin = os.path.join(os.fsencode(config), b"caf\xe9").decode(
+            "utf-8", "surrogateescape"
+        )
+        cookies(os.path.join(latin, "Default", "Cookies"), b"v11")
+        for name in ("nocolumn", "slow"):
+            write(os.path.join(config, name, "Local State"), {"os_crypt": {}})
+            write(os.path.join(config, name, "Default", "Preferences"), {})
+        write(os.path.join(latin, "Local State"), {"os_crypt": {}})
+        write(os.path.join(latin, "Default", "Preferences"), {})
+        seconds, cp.QUERY_SECONDS = cp.QUERY_SECONDS, 0.2
+        try:
+            report = cp.collect()
+            table = run()
+        finally:
+            cp.QUERY_SECONDS = seconds
+        check(
+            "password store: a lost column, an endless view and a non-UTF-8 path",
+            {
+                os.fsencode(os.path.basename(d["user_data_dir"])): (
+                    d["password_store"]["on_disk"],
+                    d["password_store"]["values"]["other"],
+                    [
+                        u["error"].split(": ")[0]
+                        for u in d["password_store"]["unreadable"]
+                    ],
+                    [p["dir"] for p in d["profiles"]],
+                )
+                for d in report["user_data_dirs"]
+            },
+            {
+                b"nocolumn": (None, 0, ["OperationalError"], ["Default"]),
+                b"slow": (None, 0, ["OperationalError"], ["Default"]),
+                b"caf\xe9": ("keyring", 0, [], ["Default"]),
+            },
+        )
+        check(
+            "password store: each unreadable database is named under the table",
+            sorted(
+                n.split(": ")[1]
+                for n in table.splitlines()
+                if n.startswith("Could not read")
+            ),
+            ["Default/Cookies", "Default/Cookies"],
+        )
+
+
 if __name__ == "__main__":
     os.makedirs(os.path.join(os.path.dirname(HERE), "tmp"), exist_ok=True)
     TMP = tempfile.mkdtemp(
@@ -1235,6 +1318,7 @@ if __name__ == "__main__":
         test_report()
         test_hostile()
         test_password_store()
+        test_password_store_hostile()
     finally:
         shutil.rmtree(TMP)
     print(f"\n{len(FAILED)} failed" if FAILED else "\nall passed")
