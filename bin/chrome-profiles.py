@@ -872,12 +872,22 @@ def describe_profile(udd, dirname, info, problem):
 
 
 def open_files(proc):
-    """What each file descriptor of the process at /proc/<pid> `proc` is open on."""
-    for fd in glob.glob(os.path.join(glob.escape(proc), "fd", "*")):
+    """What each file descriptor of the process at /proc/<pid> `proc` is open on.
+
+    None if they cannot be listed, which is the case for another user's
+    process: that is "cannot tell", not "nothing open".
+    """
+    try:
+        names = os.listdir(os.path.join(proc, "fd"))
+    except OSError:
+        return None
+    files = []
+    for name in names:
         try:
-            yield os.readlink(fd)
+            files.append(os.readlink(os.path.join(proc, "fd", name)))
         except OSError:
-            continue  # closed underfoot, or not ours to read
+            continue  # closed underfoot
+    return files
 
 
 def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
@@ -886,19 +896,25 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
 
     state      "none"        no lock and no browser
                "live"        names this host and the browser on the directory
-               "held"        names this host and a running process that has
-                             files open in the directory, but which was not
-                             recognised as its browser (a Chromium-based
-                             browser under another name, say)
+               "held"        names this host and a running process that was
+                             not recognised as the directory's browser, and
+                             either has files open in the directory (a
+                             Chromium-based browser under another name, say;
+                             this is a hint, any program with a file open
+                             there qualifies) or could not be inspected
+                             (another user's process); no browser found on
+                             the directory
                "stale"       names this host and a pid that is not running, or
-                             is running but is not using this directory (pids
-                             are reused); no browser on the directory
+                             is running and seen not to be using this
+                             directory (pids are reused); no browser on the
+                             directory
                "other_host"  names another hostname, so its pid means nothing
                              here: a shared or copied home directory, or a
                              browser in a container with its own hostname
                "missing"     a browser is running on the directory, no lock
                "mismatch"    a browser is running on the directory, and the
-                             lock names this host but some other pid
+                             lock names this host but some other pid (the
+                             detail says what that pid is doing)
                "malformed"   not a symbolic link, or not <hostname>-<pid>
                "unreadable"  could not be read
     target     the link's text, None when there is no link to read
@@ -911,6 +927,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
     def result(state, detail=None, **more):
         return {**out, "state": state, "detail": detail, **more}
 
+    if browser and not os.path.lexists(os.path.join(proc_root, str(browser["pid"]))):
+        browser = None  # it exited after the running browsers were listed
     path = os.path.join(udd, "SingletonLock")
     try:
         if not stat.S_ISLNK(os.lstat(path).st_mode):
@@ -955,6 +973,7 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
         return result("live", pid_alive=True)
     holder = os.path.join(proc_root, str(pid))
     alive = os.path.lexists(holder)
+    held = False
     if not alive:
         what = f"pid {pid} is not running"
     else:
@@ -971,14 +990,20 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
                 in_use = parse_cmdline(f.read().decode("utf-8", "replace"))[0]
         except (OSError, ValueError):
             in_use = False  # exited, or not ours to read
-        if in_use and any(f.startswith(udd + os.sep) for f in open_files(holder)):
-            return result(
-                "held",
-                f"it names {target}, and pid {pid} ({exe}) has files open in "
-                "this directory but was not recognised as its browser",
-                pid_alive=True,
+        files = open_files(holder)
+        if files is None:
+            # Staleness is a claim about that process; without a look at it
+            # there is nothing to base the claim on.
+            held = True
+            what = f"pid {pid} is running but could not be inspected"
+        elif in_use and any(f.startswith(udd + os.sep) for f in files):
+            held = True
+            what = (
+                f"pid {pid} ({exe}) has files open in this directory but was "
+                "not recognised as its browser"
             )
-        what = f"pid {pid} is {exe}, which is not using this directory"
+        else:
+            what = f"pid {pid} is {exe}, which is not using this directory"
     if browser:
         return result(
             "mismatch",
@@ -986,7 +1011,9 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
             f"{browser['pid']} and {what}",
             pid_alive=alive,
         )
-    return result("stale", f"it names {target}, and {what}", pid_alive=alive)
+    return result(
+        "held" if held else "stale", f"it names {target}, and {what}", pid_alive=alive
+    )
 
 
 # What the running column says about a lock; nothing for "none" and "live".
@@ -1147,12 +1174,19 @@ def collect(cache=False, scan=()):
         # directory this cannot make sense of must not cost the whole report.
         try:
             d = describe(udd, running, errors)
-            if d:
-                d["singleton_lock"] = singleton_lock(udd, running.get(udd))
         except Exception as e:  # noqa: BLE001
             errors.append({"user_data_dir": udd, "error": f"{type(e).__name__}: {e}"})
             continue
         if d:
+            try:
+                d["singleton_lock"] = singleton_lock(udd, running.get(udd))
+            except Exception as e:  # noqa: BLE001
+                # The lock is one fact about the directory; the rest stands.
+                d["singleton_lock"] = {
+                    **dict.fromkeys(("target", "hostname", "pid", "pid_alive")),
+                    "state": "unreadable",
+                    "detail": f"{type(e).__name__}: {e}",
+                }
             dirs.append(d)
     exts = [p["claude_extension"] for d in dirs for p in d["profiles"]]
     problems = []

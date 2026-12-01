@@ -1316,8 +1316,8 @@ def test_singleton_lock():
     proc = os.path.join(home, "proc")
     chrome = os.path.join(home, "chrome")
 
-    def process(pid, exe, cmdline, status=""):
-        os.makedirs(os.path.join(proc, pid))
+    def process(pid, exe, cmdline, status="", fds=True):
+        os.makedirs(os.path.join(proc, pid, "fd") if fds else os.path.join(proc, pid))
         os.symlink(exe, os.path.join(proc, pid, "exe"))
         os.symlink(home, os.path.join(proc, pid, "cwd"))
         write(os.path.join(proc, pid, "cmdline"), cmdline)
@@ -1356,7 +1356,6 @@ def test_singleton_lock():
     # A browser this tool does not know by name: the kernel says it is there.
     held = directory("held", f"{LOCK_HOST}-700")
     process("700", "/opt/other/browser", "/opt/other/browser\0")
-    os.makedirs(os.path.join(proc, "700", "fd"))
     os.symlink("/dev/null", os.path.join(proc, "700", "fd", "0"))
     os.symlink(
         os.path.join(held, "Default", "LOCK"), os.path.join(proc, "700", "fd", "5")
@@ -1367,7 +1366,19 @@ def test_singleton_lock():
     process(
         "801", "/opt/google/chrome/chrome", "/opt/google/chrome/chrome --type=renderer"
     )
-    os.makedirs(os.path.join(proc, "801", "fd"))
+    # Another user's process: it exists, and nothing about it can be read.
+    directory("hidden", f"{LOCK_HOST}-410")
+    process("410", "/usr/bin/python3", "python3\0", fds=False)
+    # A known browser on the directory, and the lock names another program
+    # with a file open there: that is a mismatch, not a second holder.
+    both = directory("heldbrowser", f"{LOCK_HOST}-610")
+    browser("600", "heldbrowser")
+    process("610", "/usr/bin/sqlite3", "sqlite3\0")
+    os.symlink(
+        os.path.join(both, "Default", "LOCK"), os.path.join(proc, "610", "fd", "5")
+    )
+    # Link text is whatever its author wrote.
+    directory("hostile", "x\nFORGED NOTE\x1b[2J\x07 | `c` <b>-9")
     os.symlink(
         os.path.join(child, "Default", "LOCK"), os.path.join(proc, "801", "fd", "5")
     )
@@ -1435,6 +1446,17 @@ def test_singleton_lock():
         ("mismatch", LOCK_HOST, 801, True),
     )
     check(
+        "lock: a running pid that cannot be inspected is not called stale",
+        (brief("hidden"), "could not be inspected" in lock("hidden")["detail"]),
+        (("held", LOCK_HOST, 410, True), True),
+    )
+    detail = lock("heldbrowser")["detail"]
+    check(
+        "lock: a known browser plus another holder is a mismatch naming both",
+        (brief("heldbrowser"), "pid 600" in detail, "pid 610" in detail),
+        (("mismatch", LOCK_HOST, 610, True), True, True),
+    )
+    check(
         "lock: regular file is malformed",
         brief("file"),
         ("malformed", None, None, None),
@@ -1451,8 +1473,7 @@ def test_singleton_lock():
         [("malformed", t, None) for t in targets],
     )
     directory("bytes", os.fsdecode(b"\xff\xfe-12"))
-    with contextlib.redirect_stdout(io.StringIO()):
-        print(lock("bytes")["target"])  # must be printable
+    lock("bytes")["target"].encode("utf-8")  # must be printable
     check("lock: undecodable link target", brief("bytes")[0], "other_host")
 
     def refuse(path):
@@ -1523,7 +1544,7 @@ def test_singleton_lock():
     check(
         "lock: every lock is still there, unchanged, after all three outputs",
         (snapshot() == before, len(before), len(states)),
-        (True, 16, 18),
+        (True, 19, 21),
     )
     check(
         "lock: json has a singleton_lock per user-data-dir",
@@ -1542,6 +1563,9 @@ def test_singleton_lock():
                 "mismatch": "mismatch",
                 "sandboxed": "live",
                 "held": "held",
+                "hidden": "held",
+                "heldbrowser": "mismatch",
+                "hostile": "other_host",
                 "child": "mismatch",
                 "file": "malformed",
                 "bytes": "other_host",
@@ -1586,6 +1610,18 @@ def test_singleton_lock():
             [w for w in ("remov", "delet", "clean", "unlink") if w in text.lower()],
             [],
         )
+    check(
+        "lock: link text cannot add a line or reach the terminal raw",
+        [
+            (
+                "\x1b" in text or "\x07" in text,
+                [n for n in text.splitlines() if n.startswith("FORGED")],
+                "x FORGED NOTE [2J" in text,
+            )
+            for text in (table, markdown)
+        ],
+        [(False, [], True)] * 2,
+    )
     check(
         "lock: table lines still all the same width",
         len({cp.width(line) for line in table.split("\n\n")[0].splitlines()}),
