@@ -118,6 +118,8 @@ def run(*argv):
     with contextlib.redirect_stdout(text):
         sys.argv = ["chrome-profiles.py", *argv]
         cp.main()
+    # A StringIO takes anything; a terminal or a pipe has to encode it.
+    text.getvalue().encode("utf-8")
     return text.getvalue()
 
 
@@ -188,7 +190,14 @@ def test_hostile():
                 "sync": [],
                 "account_info": [{"email": 7}, "x", {"email": "w@example.invalid"}],
                 "extensions": {
-                    "settings": {cp.EXTENSION_ID: {"manifest": None, "path": 3}}
+                    "settings": {
+                        cp.EXTENSION_ID: {
+                            "manifest": None,
+                            "path": 3,
+                            # Chrome's JSON may hold these; strict JSON may not.
+                            "disable_reasons": [float("inf"), float("nan")],
+                        }
+                    }
                 },
             },
         )
@@ -200,7 +209,21 @@ def test_hostile():
                 "Profile 2": (None, {}),
                 "../typed/Default": ({"name": "escape"}, None),
                 "Profile 3": ({"name": "line\nbreak \x1b[31m|`x`"}, {}),
+                # A lone surrogate is valid JSON and cannot be encoded as UTF-8.
+                "Profile 4": ({"name": "half " + chr(0xD800) + " pair"}, {}),
+                "Evil\x1b[31m\nFAKE LINE": (None, None),
             },
+        )
+        write(
+            os.path.join(config, "mixed", "Default", "Secure Preferences"),
+            '{"extensions": ',
+        )
+        # A directory name that is not UTF-8 reaches Python as surrogates too.
+        user_data_dir(
+            os.path.join(os.fsencode(config), b"caf\xe9").decode(
+                "utf-8", "surrogateescape"
+            ),
+            {"Default": ({"name": "latin-1 dir"}, {})},
         )
         write(os.path.join(config, "corrupt", "Local State"), '{"profile": {"info_')
         write(os.path.join(config, "corrupt", "Default", "Preferences"), {})
@@ -233,6 +256,8 @@ def test_hostile():
             )[:2]
             for e in report["errors"]
         )
+        scan_out = run("--scan", os.path.join(home, "nope"))
+        as_json = run("--json")
         typed = dirs["~/.config/typed"]["Default"]
         check(
             "hostile: wrong-typed sign-in, web login and version are dropped",
@@ -247,7 +272,7 @@ def test_hostile():
         check(
             "hostile: one bad profile does not cost its directory's other profiles",
             sorted(dirs["~/.config/mixed"]),
-            ["Default", "Profile 1", "Profile 3"],
+            ["Default", "Profile 1", "Profile 3", "Profile 4"],
         )
         check(
             "hostile: each file that could not be read is named in errors",
@@ -256,6 +281,8 @@ def test_hostile():
                 ["-", ".claude.json"],
                 ["~/.config/corrupt", "Local State"],
                 ["~/.config/mixed", "'../typed/Default'"],
+                ["~/.config/mixed", "Default/Secure Preferences"],
+                ["~/.config/mixed", "Evil\x1b[31m\nFAKE LINE"],
                 ["~/.config/mixed", "Profile 1/Preferences"],
                 ["~/.config/mixed", "Profile 2"],
             ],
@@ -280,6 +307,49 @@ def test_hostile():
             ],
             [(14, True)],
         )
+        check(
+            "notes: text from a file cannot add a line or reach the terminal raw",
+            (
+                [t for t in (table, markdown) if "\x1b" in t],
+                [n for n in table.splitlines() if n.startswith("FAKE")],
+                "Evil [31m FAKE LINE" in table,
+            ),
+            ([], [], True),
+        )
+        check(
+            "errors: a --scan directory that is not there is said so",
+            "--scan" in scan_out and "not a directory" in scan_out,
+            True,
+        )
+        check(
+            "json: no NaN or Infinity, which a strict parser refuses",
+            [word for word in ("NaN", "Infinity") if word in as_json],
+            [],
+        )
+
+    running = {}
+    with fake_home(running=running) as home:
+        config = os.path.join(home, ".config")
+        # A running browser must show up somewhere even if nothing of its
+        # directory could be read.
+        write(os.path.join(config, "nothing", "Local State"), '{"profile": ')
+        write(
+            os.path.join(config, "allbad", "Local State"),
+            {"profile": {"info_cache": {"Default": None}}},
+        )
+        for name, pid in (("nothing", 77), ("allbad", 78)):
+            running[os.path.join(config, name)] = {
+                "pid": pid,
+                "exe": "/opt/google/chrome/chrome",
+                "display": None,
+                "cdp_port": None,
+            }
+        table = run()
+        check(
+            "running: a browser on an unreadable directory is still reported",
+            ("pid 77" in table, "pid 78" in table),
+            (True, True),
+        )
 
     with fake_home() as home:
         proc = os.path.join(home, "proc")
@@ -287,18 +357,82 @@ def test_hostile():
         # After the pid counter wraps, a `chrome URL` helper can have the lower pid.
         process(proc, "90", chrome, chrome + " https://example.invalid/", start=999)
         process(proc, "4000000", chrome, chrome, start=5)
+        # One whose stat cannot be read (it is exiting) must not be taken for the oldest.
+        process(proc, "50", chrome, chrome + " https://example.invalid/x")
         process(proc, "700", chrome, chrome + "\0--user-data-dir=rel/dir\0")
-        check(
-            "running: the oldest browser is the root, whatever its pid; a relative dir with no cwd is unknown",
-            {
-                u.replace(home, "~"): b["pid"]
+        write(os.path.join(home, "pw", "DevToolsActivePort"), b"\xff\xfe\n")
+        process(
+            proc,
+            "800",
+            chrome,
+            f"{chrome}\0--remote-debugging-port=0\0--user-data-dir={home}/pw\0",
+        )
+        # The browser's own environment reads empty, so the default directory
+        # has to come from this tool's $XDG_CONFIG_HOME, as discovery's does.
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(home, "xdg")
+        try:
+            got = {
+                u.replace(home, "~"): (b["pid"], b["cdp_port"])
                 for u, b in cp.running_browsers(proc).items()
+            }
+        except ValueError as e:
+            got = f"{type(e).__name__}: {e}"
+        check(
+            "running: oldest browser is the root whatever its pid; relative dir with no cwd unknown; "
+            "odd DevToolsActivePort ignored; default dir under $XDG_CONFIG_HOME",
+            got,
+            {
+                "~/xdg/google-chrome": (4000000, None),
+                "?relative:rel/dir:700": (700, None),
+                "~/pw": (800, "0"),
             },
-            {"~/.config/google-chrome": 4000000, "?relative:rel/dir:700": 700},
+        )
+
+    tmp = tempfile.mkdtemp(dir=TMP)
+    write(
+        os.path.join(tmp, "000004.ldb"),
+        table_file({b"a": (5, b"v")}, compress=False, repeat=3),
+    )
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        got = cp.leveldb_dict(tmp)
+    check(
+        "leveldb: a table listing one block again and again is read once, then refused",
+        (got, "listed twice" in err.getvalue()),
+        ({b"a": b"v"}, True),
+    )
+
+    # A V8 string is preceded by its length. For some lengths that byte is
+    # itself a character an address may start with: 45 is "-".
+    address = "a" * 29 + "@example.invalid"
+    profile = os.path.join(tempfile.mkdtemp(dir=TMP), "Default")
+    write(
+        os.path.join(
+            profile, "IndexedDB", "https_claude.ai_0.indexeddb.leveldb", "000003.log"
+        ),
+        log_file(
+            {
+                b"k": b'"\x24'
+                + UUID_B.encode()
+                + b'"\x0demail_address"'
+                + bytes([len(address)])
+                + address.encode()
+                + b'"'
+            }
+        ),
+    )
+    with fake_home():
+        check(
+            "email: the length byte before an address is not taken for its first character",
+            cp.emails_for({UUID_B}, [profile], []),
+            {UUID_B: (address, "claude.ai site data")},
         )
     check(
         "width: joiners and variation selectors take no column",
-        (cp.width("a‍b️"), cp.width("日本"), cp.width("é")),
+        (
+            cp.width("a" + chr(0x200D) + "b" + chr(0xFE0F)),
+            cp.width("日本"),
+            cp.width("e" + chr(0x301)),
+        ),
         (2, 4, 1),
     )
 
@@ -366,8 +500,11 @@ def snappy_literal(data):
     )
 
 
-def table_file(entries, compress):
-    """A LevelDB .ldb: one data block, {key: (sequence, value or None for a deletion)}."""
+def table_file(entries, compress, repeat=1):
+    """A LevelDB .ldb: one data block, {key: (sequence, value or None for a deletion)}.
+
+    `repeat` lists that block so many times in the index, as no real table does.
+    """
 
     def block(pairs):
         raw = b"".join(
@@ -381,7 +518,7 @@ def table_file(entries, compress):
         (key + struct.pack("<Q", seq << 8 | (value is not None)), value or b"")
         for key, (seq, value) in sorted(entries.items())
     )
-    index = block([(b"\xff", varint(0) + varint(len(data) - 5))])
+    index = block([(b"\xff", varint(0) + varint(len(data) - 5))] * repeat)
     handles = varint(0) + varint(0) + varint(len(data)) + varint(len(index) - 5)
     return data + index + handles.ljust(40, b"\0") + bytes.fromhex("57fb808b247547db")
 
