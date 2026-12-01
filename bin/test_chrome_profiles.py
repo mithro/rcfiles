@@ -242,6 +242,7 @@ def test_hostile():
         storage(
             os.path.join(deep, "Default"),
             lastAuthFailureReason={"a": ["b" * 1000] * 50},
+            tokenOrg={"uuid": [[["x"]]]},
         )
         # LevelDB stores with one good file and one that is not LevelDB.
         ldb = os.path.join(config, "ldb", "Default")
@@ -326,10 +327,11 @@ def test_hostile():
                 deep_ext["enabled"],
                 deep_ext["disable_reasons"],
                 deep_ext["auth_failure"],
+                deep_ext["org_uuid"],
                 json.loads(as_json)["user_data_dirs"] != [],
                 max(len(line) for line in table.splitlines()) < 2000,
             ),
-            (False, ["?"], "?", True, True),
+            (False, ["?"], "?", None, True, True),
         )
         check(
             "plain: scalars stay, strings and lists are cut, containers inside are '?'",
@@ -527,6 +529,34 @@ def test_hostile():
         if os.geteuid()
         else "skipped as root",
     )
+    many = tempfile.mkdtemp(dir=TMP)
+    write(
+        os.path.join(many, "000003.log"),
+        log_file({b"k%d" % i: b"v" for i in range(50)}),
+    )
+    write(os.path.join(many, "000005.log"), log_file({b"late": b"v"}, sequence=99))
+    limit, cp.MAX_LEVELDB_ENTRIES = cp.MAX_LEVELDB_ENTRIES, 10
+    problems = []
+    try:
+        got = cp.leveldb_dict(many, problems, "db")
+    finally:
+        cp.MAX_LEVELDB_ENTRIES = limit
+    check(
+        "leveldb: a file with more entries than the limit is cut there and reported",
+        (sorted(got)[:2], len(got), [p.split(": ")[0] for p in problems]),
+        ([b"k0", b"k1"], 11, ["db/000003.log"]),
+    )
+    problems = []
+    check(
+        "leveldb: no file is started once the report's time is used up",
+        (cp.leveldb_dict(many, problems, "db", time.monotonic() - 1), len(problems)),
+        ({}, 1),
+    )
+    try:
+        got = cp.snappy_decompress(varint(9) + b"\x08abc")
+    except ValueError:
+        got = "ValueError"
+    check("snappy: a block shorter than it declares is refused", got, "ValueError")
     problems = []
     check(
         "leveldb: a directory that cannot be listed is a problem, not an exception",
@@ -1469,6 +1499,25 @@ def test_password_store_hostile():
         account = os.path.join(config, "fresh", "Default", "Login Data For Account")
         secrets_db(account, "logins", "password_value", [b"v11" + CIPHERTEXT])
         os.makedirs(account + "-wal")
+        # A real table, with a value no cookie is the size of and a column
+        # that is an expression.
+        odd = os.path.join(config, "odd", "Default")
+        secrets_db(
+            os.path.join(odd, "Cookies"),
+            "cookies",
+            "encrypted_value",
+            [b"v10" * (1 << 20)],
+        )
+        os.makedirs(odd, exist_ok=True)
+        con = sqlite3.connect(os.path.join(odd, "Login Data"))
+        con.execute(
+            "CREATE TABLE logins (x, password_value BLOB AS (CAST('v10' || x AS BLOB)))"
+        )
+        con.execute("INSERT INTO logins (x) VALUES ('a')")
+        con.commit()
+        con.close()
+        write(os.path.join(config, "odd", "Local State"), {"os_crypt": {}})
+        write(os.path.join(odd, "Preferences"), {})
         for name in ("nocolumn", "slow", "fresh", "heavy"):
             write(os.path.join(config, name, "Local State"), {"os_crypt": {}})
             write(os.path.join(config, name, "Default", "Preferences"), {})
@@ -1522,7 +1571,38 @@ def test_password_store_hostile():
                 [u["error"].split(": ")[0] for u in by_name["heavy"]["unreadable"]],
                 took < 10,
             ),
-            (["DataError"], True),
+            (["ValueError"], True),
+        )
+        check(
+            "password store: an oversized value and a generated column are refused",
+            (
+                by_name["odd"]["on_disk"],
+                sorted(
+                    (u["file"], u["error"].split(": ")[0])
+                    for u in by_name["odd"]["unreadable"]
+                ),
+            ),
+            (
+                None,
+                [
+                    ("Default/Cookies", "DataError"),
+                    ("Default/Login Data", "ValueError"),
+                ],
+            ),
+        )
+        seconds, cp.REPORT_READ_SECONDS = cp.REPORT_READ_SECONDS, -1
+        try:
+            hurried = cp.collect()
+        finally:
+            cp.REPORT_READ_SECONDS = seconds
+        check(
+            "password store: a report out of time reads no database, and says so",
+            {
+                u["error"].split(": ")[0]
+                for d in hurried["user_data_dirs"]
+                for u in d["password_store"]["unreadable"]
+            },
+            {"TimeoutError"},
         )
         check(
             "password store: a database reached under six profile names is counted once",
@@ -1551,11 +1631,11 @@ def test_password_store_hostile():
                 )
                 for d in report["user_data_dirs"]
                 if os.path.basename(d["user_data_dir"])
-                not in ("fresh", "heavy", "links")
+                not in ("fresh", "heavy", "links", "odd")
             },
             {
                 b"nocolumn": (None, 0, ["OperationalError"], ["Default"]),
-                b"slow": (None, 0, ["OperationalError"], ["Default"]),
+                b"slow": (None, 0, ["ValueError"], ["Default"]),
                 b"caf\xe9": ("keyring", 0, [], ["Default"]),
             },
         )
@@ -1566,7 +1646,7 @@ def test_password_store_hostile():
                 for n in table.splitlines()
                 if n.startswith("Could not read")
             ),
-            ["Default/Cookies"] * 4,
+            ["Default/Cookies"] * 5 + ["Default/Login Data"],
         )
 
 
@@ -1645,6 +1725,14 @@ def test_singleton_lock():
     # which here is nobody, or somebody else.
     nsheld = directory("nsheld", f"{LOCK_HOST}-7")
     process("900", "/app/extra/browser", "/app/extra/browser\0", "NSpid:\t900\t7\n")
+    # Pid 7 in some other sandbox, with nothing open here: not the holder.
+    process("899", "/app/other/thing", "/app/other/thing\0", "NSpid:\t899\t7\n")
+    seven = directory("seven", f"{LOCK_HOST}-7")
+    # A process whose first thread has exited is a zombie by its state only.
+    directory("threads", f"{LOCK_HOST}-430")
+    process("430", "/usr/bin/python3", "python3\0", fds=False, state="Z")
+    for task in ("430", "431"):
+        os.makedirs(os.path.join(proc, "430", "task", task))
     os.symlink(
         os.path.join(nsheld, "Default", "LOCK"), os.path.join(proc, "900", "fd", "5")
     )
@@ -1752,6 +1840,16 @@ def test_singleton_lock():
         (("held", LOCK_HOST, 7, True), True),
     )
     check(
+        "lock: another sandbox's process with the same inner pid is not the holder",
+        (brief("seven"), cp.namespaced_holder(7, seven, proc)),
+        (("stale", LOCK_HOST, 7, False), None),
+    )
+    check(
+        "lock: a process whose first thread exited while others run is not a zombie",
+        (brief("threads"), cp.exited(os.path.join(proc, "430"))),
+        (("held", LOCK_HOST, 430, True), False),
+    )
+    check(
         "lock: the process state is read past a name with brackets and spaces",
         (
             cp.exited(os.path.join(proc, "420")),
@@ -1854,7 +1952,7 @@ def test_singleton_lock():
     check(
         "lock: every lock is still there, unchanged, after all three outputs",
         (snapshot() == before, len(before), len(states)),
-        (True, 21, 25),
+        (True, 23, 27),
     )
     check(
         "lock: json has a singleton_lock per user-data-dir",
@@ -1878,6 +1976,8 @@ def test_singleton_lock():
                 "hidden": "held",
                 "zombie": "stale",
                 "nsheld": "held",
+                "seven": "stale",
+                "threads": "held",
                 "heldbrowser": "mismatch",
                 "hostile": "other_host",
                 "child": "mismatch",

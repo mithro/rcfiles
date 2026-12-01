@@ -201,11 +201,15 @@ PRUNE = {"node_modules", ".git", "Trash", "Steam"}
 # LevelDB writes tables of a few MiB and rolls its log at about 4 MiB; each
 # file is read whole, so anything far beyond that is refused, not loaded.
 MAX_LEVELDB_FILE = 256 << 20
+OUT_OF_TIME = "the time allowed for reading this report's files is used up"
 # Preferences and Local State are read whole too; a busy profile's run to
 # a few MiB.
 MAX_JSON_FILE = 64 << 20
 # A block is a few KiB unless one value is larger; Chrome's are far below this.
 MAX_LEVELDB_BLOCK = 64 << 20
+# Blocks may still unpack to a great many tiny entries. Chrome's files hold
+# thousands; reading stops at this many, which takes about a second.
+MAX_LEVELDB_ENTRIES = 1_000_000
 
 
 # --- a minimal read-only LevelDB reader ------------------------------------
@@ -265,6 +269,8 @@ def snappy_decompress(buf):
         else:  # overlapping copy repeats the last `offset` bytes
             for i in range(length):
                 out.append(out[start + i])
+    if len(out) != declared:
+        raise ValueError("a block does not unpack to the length it declares")
     return bytes(out)
 
 
@@ -342,13 +348,17 @@ def read_log(data):
             yield sequence + i, entry_kind, key, value
 
 
-def leveldb_entries(directory, problems, label=None):
+def leveldb_entries(directory, problems, label=None, deadline=math.inf):
     """Every record in a LevelDB directory, newest and oldest alike.
 
     Tolerates a file changing underfoot. A file (or the directory) that could
     not be read gets a line in `problems`, naming it under `label` (default:
     the directory's own name), and the other files are still read: what the
     caller concludes from them may then be out of date, and it can say so.
+
+    The files are whatever was found on disk, so the work is bounded: at most
+    MAX_LEVELDB_ENTRIES are taken from one file, and no file is started after
+    `deadline` (a time.monotonic() value).
     """
     label = label or os.path.basename(directory)
     try:
@@ -367,11 +377,20 @@ def leveldb_entries(directory, problems, label=None):
         path = os.path.join(directory, name)
         if not reader or not os.path.isfile(path):  # a FIFO would block the read
             continue
+        if time.monotonic() > deadline:
+            problems.append(f"{label}: not all read: {OUT_OF_TIME}")
+            return
         try:
             if os.path.getsize(path) > MAX_LEVELDB_FILE:
                 raise ValueError("too large to be a LevelDB file; skipped")
             with open(path, "rb") as f:
-                yield from reader(f.read())
+                data = f.read()
+            for count, entry in enumerate(reader(data)):
+                if count >= MAX_LEVELDB_ENTRIES:
+                    raise ValueError(
+                        "more entries than any real LevelDB file; the rest skipped"
+                    )
+                yield entry
         except FileNotFoundError:
             continue  # compacted away since the directory was listed
         except OSError as e:
@@ -380,10 +399,12 @@ def leveldb_entries(directory, problems, label=None):
             problems.append(f"{label}/{name}: {type(e).__name__}: {e}")
 
 
-def leveldb_dict(directory, problems, label=None):
+def leveldb_dict(directory, problems, label=None, deadline=math.inf):
     """The database's current contents: the newest live value of each key."""
     newest = {}
-    for sequence, kind, key, value in leveldb_entries(directory, problems, label):
+    for sequence, kind, key, value in leveldb_entries(
+        directory, problems, label, deadline
+    ):
         if key not in newest or newest[key][0] < sequence:
             newest[key] = (sequence, kind, value)
     return {k: v for k, (_, kind, v) in newest.items() if kind == 1}
@@ -701,7 +722,7 @@ def describe(udd, running, errors, deadline=math.inf):
             problem(f"{dirname}: its info_cache entry is not an object")
         else:
             try:
-                profile = describe_profile(udd, dirname, info, problem)
+                profile = describe_profile(udd, dirname, info, problem, deadline)
             except Exception as e:  # noqa: BLE001
                 # The backstop for a shape nobody thought of: it costs this
                 # profile, not its neighbours.
@@ -758,7 +779,9 @@ ENCRYPTED_COLUMNS = [
 
 
 QUERY_SECONDS = 2  # for one database; real ones answer in milliseconds
-REPORT_QUERY_SECONDS = 30  # for all of them together
+# For all the databases and LevelDB stores of one report together: these
+# are files of unknown make, and each has its own limit only.
+REPORT_READ_SECONDS = 30
 # The values looked at are cookies, passwords and tokens, a few KiB at most.
 # With this no single step of a query can be made to build something huge.
 MAX_SQL_VALUE = 1 << 20
@@ -784,21 +807,41 @@ def value_tags(path, table, column, deadline=math.inf):
     QUERY_SECONDS, or past `deadline` (a time.monotonic() value), is
     interrupted: a "table" may be a view built to never end. The clock is
     looked at between the steps of SQLite's virtual machine, so no one step
-    may be slow either: values are limited to MAX_SQL_VALUE bytes. The
-    answer has at most one row per known tag.
+    may be slow either. Only a plain table's stored column is read: a view
+    or a generated column is an expression of its author's choosing, and one
+    step of it can take minutes within any limit on sizes. Values are held
+    to MAX_SQL_VALUE bytes besides. The answer has at most one row per known
+    tag.
     """
     if time.monotonic() > deadline:
-        raise TimeoutError("not read: the time allowed for databases is used up")
+        raise TimeoutError(f"not read: {OUT_OF_TIME}")
     deadline = min(deadline, time.monotonic() + QUERY_SECONDS)
     # As bytes: a path that is not UTF-8 cannot be quoted as text.
     uri = "file:" + urllib.parse.quote(os.fsencode(path)) + "?mode=ro&immutable=1"
     con = sqlite3.connect(uri, uri=True)
-    con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE)
-    con.set_progress_handler(lambda: time.monotonic() > deadline, 100)
     known = ", ".join(f"x'{tag.hex()}'" for tag in STORE_BY_TAG)
     try:
-        # Functions and virtual tables that a schema may not use unasked.
+        con.set_progress_handler(lambda: time.monotonic() > deadline, 100)
+        if hasattr(con, "setlimit"):  # Python 3.11
+            con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE)
+        # Defence in depth: functions and virtual tables that a schema may
+        # not use unasked.
         con.execute("PRAGMA trusted_schema=OFF")
+        kinds = con.execute(
+            "SELECT type FROM sqlite_master WHERE name = ? COLLATE NOCASE", (table,)
+        ).fetchall()
+        if not kinds:  # in SQLite's own words; a -wal file may explain it
+            raise ValueError(f"no such table: {table}")
+        if kinds != [("table",)]:
+            raise ValueError(f"{table} is a {kinds[0][0]} here, not a table")
+        # The last field is 0 for a stored, visible column.
+        hidden = [
+            row[6]
+            for row in con.execute(f"PRAGMA table_xinfo([{table}])")
+            if row[1].lower() == column.lower()
+        ]
+        if hidden and hidden != [0]:
+            raise ValueError(f"{table}.{column} is not a stored column here")
         # Names in [brackets], not "quotes": SQLite takes a quoted name it
         # does not know for a string, and would count the rows of a table
         # that has lost the column as untagged instead of failing.
@@ -930,7 +973,7 @@ def password_store_notes(report):
     return notes
 
 
-def describe_profile(udd, dirname, info, problem):
+def describe_profile(udd, dirname, info, problem, deadline=math.inf):
     path = os.path.join(udd, dirname)
     problems = []
     prefs = load_json(os.path.join(path, "Preferences"), problems)
@@ -947,7 +990,9 @@ def describe_profile(udd, dirname, info, problem):
     accounts = dig(prefs, "account_info")
     exists = os.path.isdir(path)
     extension = (
-        extension_state(path, prefs, problems) if exists else {"installed": False}
+        extension_state(path, prefs, problems, deadline)
+        if exists
+        else {"installed": False}
     )
     for p in problems:
         problem(f"{dirname}/{p}")
@@ -1006,14 +1051,21 @@ def exited(proc):
     """Whether the process at /proc/<pid> `proc` is gone or is a zombie.
 
     A zombie keeps its pid until its parent collects it, and holds nothing.
+    A process whose first thread has exited while others run looks the same
+    in `stat`, and is very much alive: it still has its threads listed.
     """
     try:
         with open(proc + "/stat", "rb") as f:
-            return f.read().rpartition(b")")[2].split()[:1] == [b"Z"]
+            if f.read().rpartition(b")")[2].split()[:1] != [b"Z"]:
+                return False
     except FileNotFoundError:
         return True
     except OSError:
         return False  # there, and not ours to read
+    try:
+        return len(os.listdir(proc + "/task")) <= 1
+    except OSError:
+        return True
 
 
 def namespaced_holder(pid, udd, proc_root):
@@ -1230,7 +1282,7 @@ def lock_notes(report):
 # --- the Claude in Chrome extension ------------------------------------------
 
 
-def extension_state(profile_path, prefs, problems):
+def extension_state(profile_path, prefs, problems, deadline=math.inf):
     """What Chrome and the extension itself record about Claude in Chrome in one profile.
 
     `prefs` is the profile's Preferences as already loaded (or None).
@@ -1263,13 +1315,13 @@ def extension_state(profile_path, prefs, problems):
         except (KeyError, ValueError):
             return None
 
-    storage = leveldb_dict(store, problems, "Local Extension Settings")
+    storage = leveldb_dict(store, problems, "Local Extension Settings", deadline)
     failure = value(b"lastAuthFailureReason")
     uuid, org = value(b"accountUuid"), value(b"tokenOrg")
     out.update(
         {
             "account_uuid": uuid if isinstance(uuid, str) else None,
-            "org_uuid": org.get("uuid") if isinstance(org, dict) else None,
+            "org_uuid": text(org.get("uuid")) if isinstance(org, dict) else None,
             "signed_in": b"tokenScope" in storage and not failure,
             "auth_failure": plain(failure),
             "browser_name": text(value(b"bridgeDisplayName"))
@@ -1287,7 +1339,7 @@ EMAIL = re.compile(
 )
 
 
-def emails_for(uuids, profile_paths, problems):
+def emails_for(uuids, profile_paths, problems, deadline=math.inf):
     """{account uuid: (email, where it was found)} for as many of `uuids` as this machine can name.
 
     ~/.claude.json states its pair outright. The site-data match is a best
@@ -1310,7 +1362,7 @@ def emails_for(uuids, profile_paths, problems):
         )
         if not os.path.isdir(idb):
             continue
-        for _, _, _, blob in leveldb_entries(idb, problems, tilde(idb)):
+        for _, _, _, blob in leveldb_entries(idb, problems, tilde(idb), deadline):
             for data in (
                 (blob, blob.replace(b"\0", b"")) if b"@\0" in blob else (blob,)
             ):  # UTF-16 strings too
@@ -1340,14 +1392,16 @@ def emails_for(uuids, profile_paths, problems):
 
 def collect(cache=False, scan=()):
     running = running_browsers()
-    deadline = time.monotonic() + REPORT_QUERY_SECONDS
     dirs, errors = [], []
     for d in scan:
         if not os.path.isdir(d):
             errors.append(
                 {"user_data_dir": None, "error": f"--scan {d}: not a directory"}
             )
-    for udd in user_data_dirs(running, cache, scan):
+    found = user_data_dirs(running, cache, scan)
+    # The clock starts after the search: a slow --scan is the user's own.
+    deadline = time.monotonic() + REPORT_READ_SECONDS
+    for udd in found:
         # Chrome's files are read as found, whatever shape they are in. One
         # directory this cannot make sense of must not cost the whole report.
         try:
@@ -1378,6 +1432,7 @@ def collect(cache=False, scan=()):
                 if p["exists"]
             ],
             problems,
+            deadline,
         )
     except Exception as e:  # noqa: BLE001
         emails = {}
