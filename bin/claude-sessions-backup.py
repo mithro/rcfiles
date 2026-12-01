@@ -43,7 +43,7 @@ Restoring Desktop databases: because nothing is deleted, a -journal, -wal or
 -shm file the app has since removed can still be present and corrupt the newer
 database beside it. Work on a copy and compare timestamps before opening it.
 
-Staleness: every run, including a failed or terminated one, rewrites
+Staleness: every run, including one that fails or gets SIGTERM, rewrites
 ~/.local/state/claude-sessions-backup/warning,
 which bash/include/claude-sessions-backup prints at shell start. It is empty
 while backups are fresh; it names this machine when its last full success is
@@ -95,7 +95,9 @@ SOURCES = [
 
 # No excludes. --partial-dir rather than --partial: on an interrupted run,
 # --partial replaces the complete copy on the server with the truncated new one.
-# Not --inplace, for the same reason. --sparse: VM images are mostly holes.
+# Not --inplace, for the same reason. An interrupted file may start again from
+# the beginning. --sparse: VM images are mostly holes (-z in main() is what keeps
+# the holes off the wire). Entries named exactly .rsync-partial are not sent.
 RSYNC_OPTS = [
     "-a",
     "--sparse",
@@ -260,6 +262,9 @@ def update_state(succeeded: bool, now: datetime.datetime, extra_warnings) -> lis
 
 
 def main() -> int:
+    if shutil.which("rsync") is None:
+        print("rsync not installed", file=sys.stderr)
+        return 2
     label = machine_label()
     local = socket.gethostname().split(".")[0] == "big-storage"
     if local:
@@ -285,7 +290,7 @@ def main() -> int:
             return 2
         # rrsync on the server makes paths relative to this machine's claude-sessions dir.
         dest_prefix = f"tim@{BACKUP_HOST}:"
-        rsync_base = ["rsync", *RSYNC_OPTS, "-e", SSH]
+        rsync_base = ["rsync", *RSYNC_OPTS, "-z", "-e", SSH]
 
     print(
         f"claude-sessions-backup: {label} -> {'local ' + str(dest_root) if local else BACKUP_HOST}"
@@ -348,6 +353,16 @@ def main() -> int:
     return 1 if failures else 0
 
 
+def other_machine_warnings() -> list:
+    """What the warning file now says about other machines (big-storage only)."""
+    try:
+        lines = (STATE_DIR / "warning").read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    texts = [ln.removeprefix("claude-sessions-backup: ") for ln in lines]
+    return [t for t in texts if not t.startswith("this machine ")]
+
+
 def run() -> int:
     """main(), recording a failure however it ends (early return, crash, SIGTERM)."""
 
@@ -362,14 +377,14 @@ def run() -> int:
         recorded = code != 2
         return code
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if not recorded:
-            update_state(False, datetime.datetime.now(datetime.UTC), [])
+            update_state(
+                False, datetime.datetime.now(datetime.UTC), other_machine_warnings()
+            )
 
 
 if __name__ == "__main__":
-    if shutil.which("rsync") is None:
-        print("rsync not installed", file=sys.stderr)
-        sys.exit(2)
     started = time.monotonic()
     code = run()
     print(f"  took {time.monotonic() - started:.0f}s")

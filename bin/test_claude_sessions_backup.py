@@ -14,10 +14,11 @@ checked without a network. Real rsync is used for the end-to-end layout case.
 
 import datetime
 import importlib.util
+import json
 import os
 import pathlib
 import shutil
-import socket
+import signal
 import subprocess
 import sys
 import tempfile
@@ -227,74 +228,166 @@ def test_config():
 
 # A stand-in rsync: logs its arguments, then fails or hangs as the test asks.
 FAKE_RSYNC = """#!/usr/bin/env python3
-import os, sys, time
+import json, os, sys, time
 with open(os.environ["FAKE_LOG"], "a") as f:
-    f.write(" ".join(sys.argv[1:]) + "\\n")
-if os.environ["FAKE_MODE"] == "hang":
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+mode = os.environ["FAKE_MODE"]
+if mode == "hang":
     time.sleep(60)
-sys.exit(23 if os.environ["FAKE_MODE"] == "fail" else 0)
+marker = sys.argv[-2].endswith(".last-backup")
+sys.exit(23 if mode == "fail" or (mode == "marker" and marker) else 0)
 """
 
+# Runs the real script as if on big-storage, with /backups inside the test tree.
+AS_BIG_STORAGE = """
+import importlib.util, os, pathlib, socket, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("csb", sys.argv[1])
+csb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(csb)
+socket.gethostname = lambda: "big-storage"
+os.path.ismount = lambda p: os.environ["FAKE_MODE"] != "unmounted"
+csb.BACKUP_ROOT = pathlib.Path(sys.argv[2])
+sys.exit(csb.run())
+"""
 
-def test_main_outcomes():
-    """Run the real script with a stand-in rsync: what state does each ending leave?"""
-    if socket.gethostname().split(".")[0] == "big-storage":
-        # main() copies locally there, so this would touch the real /backups.
-        print("skip main() outcomes: this is the backup server")
-        return
-    for mode in ("ok", "fail", "hang", "nokey"):
-        with tempfile.TemporaryDirectory(dir=HERE) as td:
-            home = pathlib.Path(td)
-            (home / "bin").mkdir()
-            fake = home / "bin/rsync"
-            fake.write_text(FAKE_RSYNC)
-            fake.chmod(0o755)
-            (home / ".claude/projects").mkdir(parents=True)
-            if mode != "nokey":
-                (home / ".ssh/keys").mkdir(parents=True)
-                (home / ".ssh/keys/claude-sessions-backup").write_text("")
-            state = home / "state/claude-sessions-backup"
-            log = home / "log"
-            env = {
-                **os.environ,
-                "HOME": td,
-                "XDG_STATE_HOME": str(home / "state"),
-                "PATH": f"{home}/bin:{os.environ['PATH']}",
-                "FAKE_LOG": str(log),
-                "FAKE_MODE": mode,
-            }
-            state.mkdir(parents=True)
-            (state / "last-success").write_text("2026-01-01T00:00:00Z\n")
-            proc = subprocess.Popen(
-                [sys.executable, os.path.join(HERE, "claude-sessions-backup.py")],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
+OTHER = "other.example: last backup long ago"
+
+
+def run_script(mode: str, local: bool):
+    """Run the script with a stand-in rsync; return what it did and left behind."""
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        home = pathlib.Path(td)
+        (home / "bin").mkdir()
+        fake = home / "bin/rsync"
+        fake.write_text(FAKE_RSYNC)
+        fake.chmod(0o755)
+        for src, _name in csb.SOURCES:
+            path = home / src.removeprefix("~/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix:
+                path.write_text("x")
+            else:
+                path.mkdir()
+        (home / "elsewhere").mkdir()
+        (home / ".claude/projects/linked").symlink_to(home / "elsewhere")
+        root = home / "backups"
+        dest = root / "big-storage.welland.mithis.com/claude-sessions"
+        dest.mkdir(parents=True)
+        dest.chmod(0o755)
+        if mode != "nokey":
+            (home / ".ssh/keys").mkdir(parents=True)
+            (home / ".ssh/keys/claude-sessions-backup").write_text("")
+        state = home / "state/claude-sessions-backup"
+        state.mkdir(parents=True)
+        (state / "last-success").write_text("2026-01-01T00:00:00Z\n")
+        (state / "warning").write_text(f"claude-sessions-backup: {OTHER}\n")
+        log = home / "log"
+        script = os.path.join(HERE, "claude-sessions-backup.py")
+        if local:
+            (home / "wrap.py").write_text(AS_BIG_STORAGE)
+            cmd = [sys.executable, str(home / "wrap.py"), script, str(root)]
+        else:
+            # A fixed hostname, so this never takes big-storage's local path.
+            (home / "wrap.py").write_text(
+                AS_BIG_STORAGE.replace('"big-storage"', '"test.example"')
             )
+            cmd = [sys.executable, str(home / "wrap.py"), script, str(root)]
+        env = {
+            **os.environ,
+            "HOME": td,
+            "XDG_STATE_HOME": str(home / "state"),
+            "PATH": f"{home}/bin:{os.environ['PATH']}",
+            "SSH_AUTH_SOCK": "",
+            "FAKE_LOG": str(log),
+            "FAKE_MODE": mode,
+        }
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
             if mode == "hang":
                 deadline = time.monotonic() + 20
                 while not log.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 proc.terminate()
             out, _ = proc.communicate(timeout=30)
-            want = {"ok": 0, "fail": 1, "hang": 143, "nokey": 2}[mode]
-            case(f"{mode}: exit status {want}", proc.returncode == want, out)
-            calls = log.read_text() if log.exists() else ""
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        calls = log.read_text().splitlines() if log.exists() else []
+        return {
+            "home": td,
+            "code": proc.returncode,
+            "out": out,
+            "calls": [json.loads(c) for c in calls],
+            "warning": (state / "warning").read_text(),
+            "failing": (state / "failing-since").exists(),
+            "mode": dest.stat().st_mode & 0o777,
+            "stamped": (dest / ".last-backup").exists(),
+        }
+
+
+def expected_calls(home: str, local: bool):
+    """Every rsync command a successful run must issue, in order, exactly."""
+    opts = list(csb.RSYNC_OPTS)
+    dst = f"{home}/backups/big-storage.welland.mithis.com/claude-sessions/"
+    if not local:
+        key = f"{home}/.ssh/keys/claude-sessions-backup"
+        opts += ["-z", "-e", csb.SSH.replace(str(csb.KEY), key)]
+        dst = f"tim@{csb.BACKUP_HOST}:"
+    h = f"{home}/"
+    return [
+        [*opts, "--exclude=/linked", f"{h}.claude/projects/", f"{dst}projects/"],
+        [*opts, f"{h}elsewhere/", f"{dst}projects/linked/"],
+        [*opts, f"{h}.claude/history.jsonl", f"{dst}./"],
+        [*opts, f"{h}.claude/todos/", f"{dst}todos/"],
+        [
+            *opts,
+            f"{h}.config/superpowers/conversation-archive/",
+            f"{dst}conversation-archive/",
+        ],
+        [*opts, f"{h}.config/Claude/", f"{dst}claude-desktop/"],
+    ]
+
+
+def test_main_outcomes():
+    """What does each way of ending send, and what state does it leave?"""
+    codes = {"ok": 0, "fail": 1, "marker": 1, "hang": 143, "nokey": 2, "unmounted": 2}
+    runs = [(m, False) for m in ("ok", "fail", "marker", "hang", "nokey")]
+    runs += [(m, True) for m in ("ok", "fail", "hang", "unmounted")]
+    for mode, local in runs:
+        where = f"{mode}/{'local' if local else 'ssh'}"
+        r = run_script(mode, local)
+        ok = mode == "ok"
+        case(f"{where}: exit status", r["code"] == codes[mode], r)
+        case(f"{where}: failing-since only on failure", r["failing"] != ok, r)
+        case(
+            f"{where}: this machine warned about only on failure",
+            ("this machine last succeeded 2026-01-01" in r["warning"]) != ok,
+            r,
+        )
+        if mode in ("hang", "nokey", "unmounted"):
             case(
-                f"{mode}: marker sent only after success",
-                (".last-backup" in calls) == (mode == "ok"),
-                calls,
+                f"{where}: warnings about other machines kept", OTHER in r["warning"], r
             )
-            warning = state / "warning"
-            stale = (
-                warning.exists() and "last succeeded 2026-01-01" in warning.read_text()
-            )
-            case(f"{mode}: warning shown only on failure", stale == (mode != "ok"), out)
-            case(
-                f"{mode}: failing-since recorded only on failure",
-                (state / "failing-since").exists() == (mode != "ok"),
-            )
+        if local:
+            case(f"{where}: .last-backup only on success", r["stamped"] == ok, r)
+            if mode != "unmounted":
+                case(f"{where}: destination made 0700", r["mode"] == 0o700, r)
+        elif mode in ("ok", "fail", "hang"):
+            sent = any(c[-2].endswith(".last-backup") for c in r["calls"])
+            case(f"{where}: marker only after success", sent == ok, r)
+        if ok:
+            want = expected_calls(r["home"], local)
+            case(f"{where}: exact rsync commands", r["calls"][: len(want)] == want, r)
 
 
 def test_stale_machines():

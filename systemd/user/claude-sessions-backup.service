@@ -18,6 +18,8 @@ Environment=SSH_AUTH_SOCK=
 Nice=10
 IOSchedulingClass=idle
 # A laptop off the network just fails this run; the timer retries next hour.
-# 12h because the first copy of Desktop's VM images takes hours on a slow link;
-# a stalled transfer is ended by rsync's own --timeout.
-TimeoutStartSec=12h
+# Long enough for a first copy of Desktop's VM images on a slow link, but no
+# longer: the next run, transcripts included, cannot start until this one ends.
+TimeoutStartSec=3h
+# The script records a SIGTERM and exits 143; a plain stop is not a failure.
+SuccessExitStatus=143
