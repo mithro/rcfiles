@@ -79,16 +79,17 @@ JSON shape:
    "errors": [{"user_data_dir": str | null, "error": str}],
    "unmatched_running": {user-data-dir: {...}}}
   claude_extension is {"installed": false}, or "installed", "version",
-  "enabled", "disable_reasons" and, once the extension has storage,
-  "account_uuid", "org_uuid", "signed_in", "auth_failure", "browser_name",
-  "device_id", "account_email", "email_source".
+  "enabled", "disable_reasons", "account_email", "email_source" and, once
+  the extension has storage, "account_uuid", "org_uuid", "signed_in",
+  "auth_failure", "browser_name", "device_id".
 The JSON holds no tokens, but the account, organisation and device IDs and the
 email addresses identify you: read it through before pasting it anywhere.
 
 A file or profile that could not be made sense of is listed in "errors" (and
 noted under the tables) instead of stopping the report; the rest of its
-directory is still reported. "user_data_dir" is null for ~/.claude.json and
-the email lookup.
+directory is still reported. "user_data_dir" is null for ~/.claude.json, the
+email lookup and a --scan directory that is not there. A LevelDB file that
+could not be read is the exception: it is warned about on stderr only.
 
 Profiles listed in Local State whose directory is gone have "exists": false;
 the tables leave them out and say how many were skipped.
@@ -97,6 +98,7 @@ the tables leave them out and say how many were skipped.
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import struct
@@ -219,9 +221,14 @@ def read_table(data):
     _, pos = varint(footer, pos)
     index_offset, pos = varint(footer, pos)
     index_size, pos = varint(footer, pos)
+    seen = set()
     for _, handle in read_block(data, index_offset, index_size):
         block_offset, p = varint(handle, 0)
         block_size, p = varint(handle, p)
+        # No real table does this; one built to would be read many times over.
+        if block_offset in seen:
+            raise ValueError("a data block is listed twice")
+        seen.add(block_offset)
         for internal_key, value in read_block(data, block_offset, block_size):
             trailer = struct.unpack("<Q", internal_key[-8:])[0]
             yield trailer >> 8, trailer & 0xFF, internal_key[:-8], value
@@ -342,9 +349,16 @@ def home():
 
 
 def config_home(env=os.environ):
-    return env.get("XDG_CONFIG_HOME") or os.path.join(
-        env.get("HOME") or home(), ".config"
-    )
+    """$XDG_CONFIG_HOME, or ~/.config, as `env` has them.
+
+    An `env` that names neither, as a running browser's usually does because
+    it reads empty, means this tool's own: both of them, not just $HOME.
+    """
+    if env.get("XDG_CONFIG_HOME"):
+        return env["XDG_CONFIG_HOME"]
+    if env.get("HOME"):
+        return os.path.join(env["HOME"], ".config")
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.join(home(), ".config")
 
 
 def parse_cmdline(raw, cwd=None):
@@ -391,14 +405,18 @@ def default_user_data_dir(exe, env):
 
 
 def start_time(proc):
-    """When the process started, in clock ticks since boot (0 if unreadable)."""
+    """When the process started, in clock ticks since boot.
+
+    Infinity if that cannot be read, which sorts it last: a process that is
+    just exiting must not be taken for the oldest.
+    """
     try:
         with open(proc + "/stat", "rb") as f:
             # Field 22. The name in field 2 may hold spaces and brackets, so
             # count from the last ")": state is then field 3.
             return int(f.read().rpartition(b")")[2].split()[19])
     except (OSError, ValueError, IndexError):
-        return 0
+        return math.inf
 
 
 def running_browsers(proc_root="/proc"):
@@ -456,9 +474,12 @@ def running_browsers(proc_root="/proc"):
             continue
         port = opts.get("--remote-debugging-port")
         if port is not None:
+            path = os.path.join(udd, "DevToolsActivePort")
             try:  # with port 0 Chrome writes the port it really chose here
-                with open(os.path.join(udd, "DevToolsActivePort")) as f:
-                    port = f.readline().strip() or port
+                if os.path.isfile(path):  # and nothing that would block or stall
+                    with open(path, "rb") as f:
+                        digits = re.match(rb"\d*", f.readline(64)).group()
+                    port = digits.decode() or port
             except OSError:
                 pass
         found[udd] = {
@@ -583,8 +604,6 @@ def describe_profile(udd, dirname, info, problem):
     path = os.path.join(udd, dirname)
     problems = []
     prefs = load_json(os.path.join(path, "Preferences"), problems)
-    for p in problems:
-        problem(f"{dirname}/{p}")
     signed_in = text(info.get("user_name"))
     if not signed_in:
         sync_on = None
@@ -597,6 +616,11 @@ def describe_profile(udd, dirname, info, problem):
         )
     accounts = dig(prefs, "account_info")
     exists = os.path.isdir(path)
+    extension = (
+        extension_state(path, prefs, problems) if exists else {"installed": False}
+    )
+    for p in problems:
+        problem(f"{dirname}/{p}")
     return {
         "dir": dirname,
         "name": text(info.get("name")),
@@ -609,9 +633,7 @@ def describe_profile(udd, dirname, info, problem):
             if isinstance(a, dict) and text(a.get("email"))
         ],
         "windows_open": False,  # filled in by describe()
-        "claude_extension": extension_state(path, prefs, problems)
-        if exists
-        else {"installed": False},
+        "claude_extension": extension,
     }
 
 
@@ -712,7 +734,13 @@ def emails_for(uuids, profile_paths, problems):
                             default=None,
                         )
                         if near:
-                            votes[uuid][near.group(1).decode()] += 1
+                            email = near.group(1)
+                            # The string's length byte comes just before it,
+                            # and for some lengths is itself a character an
+                            # address may start with ("-" is 45, "2" is 50).
+                            if email[0] == len(email) - 1:
+                                email = email[1:]
+                            votes[uuid][email.decode()] += 1
                         at = data.find(needle, at + 1)
     for uuid, counter in votes.items():
         if counter:
@@ -723,6 +751,11 @@ def emails_for(uuids, profile_paths, problems):
 def collect(cache=False, scan=()):
     running = running_browsers()
     dirs, errors = [], []
+    for d in scan:
+        if not os.path.isdir(d):
+            errors.append(
+                {"user_data_dir": None, "error": f"--scan {d}: not a directory"}
+            )
     for udd in user_data_dirs(running, cache, scan):
         # Chrome's files are read as found, whatever shape they are in. One
         # directory this cannot make sense of must not cost the whole report.
@@ -755,7 +788,9 @@ def collect(cache=False, scan=()):
             e["account_email"], e["email_source"] = emails.get(
                 e.get("account_uuid"), (None, None)
             )
-    known = {d["user_data_dir"] for d in dirs} | {e["user_data_dir"] for e in errors}
+    # Only what made it into the report: a running browser whose directory
+    # could not be read at all still has to be listed somewhere.
+    known = {d["user_data_dir"] for d in dirs}
     return {
         "user_data_dirs": dirs,
         "errors": errors,
@@ -837,8 +872,30 @@ GUESS = "~"  # before a Claude account that was matched, not read outright
 
 
 def clean(cell):
-    """`cell` as one line of text: a newline or escape in a profile name becomes a space."""
-    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in str(cell))
+    """`cell` as one line that any terminal or pipe can take.
+
+    A control character (a newline or escape in a profile name) becomes a
+    space. A lone surrogate, which is what a file name that is not UTF-8 or a
+    half pair in JSON turns into and which cannot be encoded, becomes "?".
+    """
+    return "".join(
+        " " if (kind := unicodedata.category(c)) == "Cc" else "?" if kind == "Cs" else c
+        for c in str(cell)
+    )
+
+
+def finite(value):
+    """`value` with every NaN and infinity replaced by None.
+
+    Chrome's files, as Python reads them, may hold both; JSON may not.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [finite(v) for v in value]
+    return value
 
 
 def width(cell):
@@ -944,7 +1001,7 @@ def main():
 
     report = collect(args.cache, args.scan)
     if args.format == "json":
-        json.dump(report, sys.stdout, indent=2)
+        json.dump(finite(report), sys.stdout, indent=2, allow_nan=False)
         print()
         return
     header, groups, stale = rows_for(report, args.web_logins)
@@ -971,9 +1028,16 @@ def main():
         notes.append(
             f"Running Chrome with no readable profile list: pid {b['pid']} {u}"
         )
+    for d in report["user_data_dirs"]:
+        if d["running"] and not any(p["exists"] for p in d["profiles"]):
+            notes.append(
+                "Running Chrome with no readable profile: "
+                f"pid {d['running']['pid']} {d['user_data_dir']}"
+            )
     if notes:
         print()
-        print("\n".join(notes))
+        # Notes quote paths, profile names and error text: all as found on disk.
+        print("\n".join(clean(note) for note in notes))
 
 
 if __name__ == "__main__":
