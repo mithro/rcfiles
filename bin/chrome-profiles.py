@@ -134,14 +134,17 @@ Profiles listed in Local State whose directory is gone have "exists": false;
 the tables leave them out and say how many were skipped.
 "singleton_lock" is the directory's SingletonLock: "target" is the link's text
 and "hostname" and "pid" its two halves (null when there is no link, or it does
-not parse); "pid_alive" is whether that pid exists here (null when not judged);
+not parse); "pid_alive" is whether that pid is running here (null when not
+judged);
 "detail" is a sentence for a person, null when all is normal. "state" is one of
   "none"        no lock, and no browser or a headless shell (it takes none)
   "live"        names this host and the browser running on the directory
-  "held"        names this host and a running process that has files open in
-                the directory, but was not recognised as its browser
-  "stale"       names this host and a pid that is not running, or is running
-                but is not using this directory (pids are reused)
+  "held"        names this host and a running process that was not recognised
+                as the directory's browser, and has files open in it or could
+                not be inspected (see singleton_lock() for the cases)
+  "stale"       names this host and a pid that is not running, or is seen not
+                to be using this directory, or is another user's (pids are
+                reused)
   "other_host"  names another hostname; cannot be judged from this machine
   "missing"     a browser is running on the directory but there is no lock
   "mismatch"    a browser is running on the directory, lock names another pid
@@ -963,6 +966,54 @@ def open_files(proc):
     return files
 
 
+def owner(path):
+    """The uid that owns `path` itself (a link, not what it points to), or None."""
+    try:
+        return os.lstat(path).st_uid
+    except OSError:
+        return None
+
+
+def exited(proc):
+    """Whether the process at /proc/<pid> `proc` is gone or is a zombie.
+
+    A zombie keeps its pid until its parent collects it, and holds nothing.
+    """
+    try:
+        with open(proc + "/stat", "rb") as f:
+            return f.read().rpartition(b")")[2].split()[:1] == [b"Z"]
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # there, and not ours to read
+
+
+def namespaced_holder(pid, udd, proc_root):
+    """The pid here of a process that is `pid` inside a pid namespace of its
+    own and has files open under `udd`, or None.
+
+    A browser in a sandbox (flatpak) writes its inner pid in the lock. When
+    running_browsers() did not connect that browser with this directory, the
+    number names nothing here, or some unrelated process.
+    """
+    for status in glob.glob(os.path.join(proc_root, "[0-9]*", "status")):
+        try:
+            with open(status, errors="replace") as f:
+                inner = [
+                    p
+                    for line in f
+                    if line.startswith("NSpid:")
+                    for p in line.split()[2:]
+                ]
+        except OSError:
+            continue  # exited, or not ours to read
+        if str(pid) in inner:
+            files = open_files(os.path.dirname(status)) or []
+            if any(f.startswith(udd + os.sep) for f in files):
+                return int(os.path.basename(os.path.dirname(status)))
+    return None
+
+
 def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
     """What `udd`/SingletonLock says, judged against `browser`, the entry
     running_browsers() has for this directory (None: no browser found on it).
@@ -975,13 +1026,15 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
                              either has files open in the directory (a
                              Chromium-based browser under another name, say;
                              this is a hint, any program with a file open
-                             there qualifies) or could not be inspected
-                             (another user's process); no browser found on
-                             the directory
-               "stale"       names this host and a pid that is not running, or
-                             is running and seen not to be using this
-                             directory (pids are reused); no browser on the
-                             directory
+                             there qualifies), or could not be inspected
+                             although it belongs to the lock's owner, or is
+                             that pid only inside its own pid namespace; no
+                             browser found on the directory
+               "stale"       names this host and a pid that is not running
+                             (or is a zombie), or is running and seen not to
+                             be using this directory, or belongs to another
+                             user than the lock (pids are reused); no browser
+                             on the directory
                "other_host"  names another hostname, so its pid means nothing
                              here: a shared or copied home directory, or a
                              browser in a container with its own hostname
@@ -994,7 +1047,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
                "unreadable"  could not be read
     target     the link's text, None when there is no link to read
     hostname, pid  parsed from it (None when it does not parse)
-    pid_alive  whether that pid exists under `proc_root`; None when not judged
+    pid_alive  whether that pid is a process under `proc_root` that has not
+               exited; None when not judged
     detail     one sentence for a person, None for "none" and "live"
     """
     out = dict.fromkeys(("state", "target", "hostname", "pid", "pid_alive", "detail"))
@@ -1006,7 +1060,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
         browser = None  # it exited after the running browsers were listed
     path = os.path.join(udd, "SingletonLock")
     try:
-        if not stat.S_ISLNK(os.lstat(path).st_mode):
+        lock_stat = os.lstat(path)
+        if not stat.S_ISLNK(lock_stat.st_mode):
             return result("malformed", "it is not a symbolic link")
         target = os.readlink(path)
     except FileNotFoundError:
@@ -1047,7 +1102,7 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
     if pid in pids:
         return result("live", pid_alive=True)
     holder = os.path.join(proc_root, str(pid))
-    alive = os.path.lexists(holder)
+    alive = os.path.lexists(holder) and not exited(holder)
     held = False
     if not alive:
         what = f"pid {pid} is not running"
@@ -1066,7 +1121,16 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
         except (OSError, ValueError):
             in_use = False  # exited, or not ours to read
         files = open_files(holder)
-        if files is None:
+        if files is None and exited(holder):
+            alive = False  # it went while being looked at
+            what = f"pid {pid} is not running"
+        elif files is None and owner(holder) not in (None, lock_stat.st_uid):
+            # The usual case of a pid that cannot be inspected: after a
+            # reboot an old lock's number belongs to some system process.
+            what = (
+                f"pid {pid} is another user's process, which cannot have made this lock"
+            )
+        elif files is None:
             # Staleness is a claim about that process; without a look at it
             # there is nothing to base the claim on.
             held = True
@@ -1086,6 +1150,16 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
             f"{browser['pid']} and {what}",
             pid_alive=alive,
         )
+    if not held:
+        outer = namespaced_holder(pid, udd, proc_root)
+        if outer:
+            return result(
+                "held",
+                f"it names {target}, which is pid {outer} as seen inside its own "
+                "pid namespace, and that process has files open in this "
+                "directory but was not recognised as its browser",
+                pid_alive=True,
+            )
     return result(
         "held" if held else "stale", f"it names {target}, and {what}", pid_alive=alive
     )

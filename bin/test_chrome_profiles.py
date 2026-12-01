@@ -1506,13 +1506,15 @@ def test_singleton_lock():
     proc = os.path.join(home, "proc")
     chrome = os.path.join(home, "chrome")
 
-    def process(pid, exe, cmdline, status="", fds=True):
+    def process(pid, exe, cmdline, status="", fds=True, state="S"):
         os.makedirs(os.path.join(proc, pid, "fd") if fds else os.path.join(proc, pid))
         os.symlink(exe, os.path.join(proc, pid, "exe"))
         os.symlink(home, os.path.join(proc, pid, "cwd"))
         write(os.path.join(proc, pid, "cmdline"), cmdline)
         write(os.path.join(proc, pid, "environ"), f"HOME={home}\0")
         write(os.path.join(proc, pid, "status"), f"Name:\tx\n{status}")
+        # The name may hold anything, brackets and spaces included.
+        write(os.path.join(proc, pid, "stat"), f"{pid} (a) b) {state} 1 1 1 0")
 
     def browser(pid, name, status="", exe="/opt/google/chrome/chrome"):
         udd = os.path.join(chrome, name)
@@ -1561,6 +1563,17 @@ def test_singleton_lock():
     # Another user's process: it exists, and nothing about it can be read.
     directory("hidden", f"{LOCK_HOST}-410")
     process("410", "/usr/bin/python3", "python3\0", fds=False)
+    # A process that has exited and not yet been collected by its parent.
+    directory("zombie", f"{LOCK_HOST}-420")
+    process("420", "/usr/bin/python3", "", state="Z")
+    # A browser in a pid namespace that was not connected with its directory
+    # (its executable is not one known by name): the lock holds its inner pid,
+    # which here is nobody, or somebody else.
+    nsheld = directory("nsheld", f"{LOCK_HOST}-7")
+    process("900", "/app/extra/browser", "/app/extra/browser\0", "NSpid:\t900\t7\n")
+    os.symlink(
+        os.path.join(nsheld, "Default", "LOCK"), os.path.join(proc, "900", "fd", "5")
+    )
     # A known browser on the directory, and the lock names another program
     # with a file open there: that is a mismatch, not a second holder.
     both = directory("heldbrowser", f"{LOCK_HOST}-610")
@@ -1641,6 +1654,37 @@ def test_singleton_lock():
         "lock: a running pid that cannot be inspected is not called stale",
         (brief("hidden"), "could not be inspected" in lock("hidden")["detail"]),
         (("held", LOCK_HOST, 410, True), True),
+    )
+    # ... unless it is another user's: that user cannot have made the link.
+    real_owner = cp.owner
+    cp.owner = lambda p: 0 if p.endswith("/410") else real_owner(p)
+    try:
+        got = (brief("hidden"), "another user's" in lock("hidden")["detail"])
+    finally:
+        cp.owner = real_owner
+    check(
+        "lock: a pid that now belongs to another user is stale",
+        got,
+        (("stale", LOCK_HOST, 410, True), True),
+    )
+    check(
+        "lock: a zombie holds nothing",
+        (brief("zombie"), "is not running" in lock("zombie")["detail"]),
+        (("stale", LOCK_HOST, 420, False), True),
+    )
+    check(
+        "lock: a pid that is the holder's inside its own namespace is held, not stale",
+        (brief("nsheld"), "pid 900" in lock("nsheld")["detail"]),
+        (("held", LOCK_HOST, 7, True), True),
+    )
+    check(
+        "lock: the process state is read past a name with brackets and spaces",
+        (
+            cp.exited(os.path.join(proc, "420")),
+            cp.exited(os.path.join(proc, "410")),
+            cp.exited(os.path.join(proc, "12345")),
+        ),
+        (True, False, True),
     )
     detail = lock("heldbrowser")["detail"]
     check(
@@ -1736,7 +1780,7 @@ def test_singleton_lock():
     check(
         "lock: every lock is still there, unchanged, after all three outputs",
         (snapshot() == before, len(before), len(states)),
-        (True, 19, 22),
+        (True, 21, 24),
     )
     check(
         "lock: json has a singleton_lock per user-data-dir",
@@ -1757,6 +1801,8 @@ def test_singleton_lock():
                 "sandboxed": "live",
                 "held": "held",
                 "hidden": "held",
+                "zombie": "stale",
+                "nsheld": "held",
                 "heldbrowser": "mismatch",
                 "hostile": "other_host",
                 "child": "mismatch",
