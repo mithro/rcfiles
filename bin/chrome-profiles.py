@@ -136,14 +136,17 @@ Profiles listed in Local State whose directory is gone have "exists": false;
 the tables leave them out and say how many were skipped.
 "singleton_lock" is the directory's SingletonLock: "target" is the link's text
 and "hostname" and "pid" its two halves (null when there is no link, or it does
-not parse); "pid_alive" is whether that pid exists here (null when not judged);
+not parse); "pid_alive" is whether that pid is running here (null when not
+judged);
 "detail" is a sentence for a person, null when all is normal. "state" is one of
   "none"        no lock, and no browser or a headless shell (it takes none)
   "live"        names this host and the browser running on the directory
-  "held"        names this host and a running process that has files open in
-                the directory, but was not recognised as its browser
-  "stale"       names this host and a pid that is not running, or is running
-                but is not using this directory (pids are reused)
+  "held"        names this host and a running process that was not recognised
+                as the directory's browser, and has files open in it or could
+                not be inspected (see singleton_lock() for the cases)
+  "stale"       names this host and a pid that is not running, or is seen not
+                to be using this directory, or is another user's (pids are
+                reused)
   "other_host"  names another hostname; cannot be judged from this machine
   "missing"     a browser is running on the directory but there is no lock
   "mismatch"    a browser is running on the directory, lock names another pid
@@ -199,6 +202,15 @@ PRUNE = {"node_modules", ".git", "Trash", "Steam"}
 # LevelDB writes tables of a few MiB and rolls its log at about 4 MiB; each
 # file is read whole, so anything far beyond that is refused, not loaded.
 MAX_LEVELDB_FILE = 256 << 20
+OUT_OF_TIME = "the time allowed for reading this report's files is used up"
+# Preferences and Local State are read whole too; a busy profile's run to
+# a few MiB.
+MAX_JSON_FILE = 64 << 20
+# A block is a few KiB unless one value is larger; Chrome's are far below this.
+MAX_LEVELDB_BLOCK = 64 << 20
+# Blocks may still unpack to a great many tiny entries. Chrome's files hold
+# thousands; reading stops at this many, which takes about a second.
+MAX_LEVELDB_ENTRIES = 1_000_000
 
 
 # --- a minimal read-only LevelDB reader ------------------------------------
@@ -221,9 +233,15 @@ def varint(buf, pos):
 
 
 def snappy_decompress(buf):
-    _, pos = varint(buf, 0)
+    # The block starts with its uncompressed length. Holding the output to
+    # it keeps a few MiB of copy instructions from unpacking into gigabytes.
+    declared, pos = varint(buf, 0)
+    if declared > MAX_LEVELDB_BLOCK:
+        raise ValueError("a block claims to unpack to more than any real one")
     out = bytearray()
     while pos < len(buf):
+        if len(out) > declared:
+            raise ValueError("a block unpacks to more than it declares")
         tag = buf[pos]
         pos += 1
         kind = tag & 3
@@ -252,6 +270,8 @@ def snappy_decompress(buf):
         else:  # overlapping copy repeats the last `offset` bytes
             for i in range(length):
                 out.append(out[start + i])
+    if len(out) != declared:
+        raise ValueError("a block does not unpack to the length it declares")
     return bytes(out)
 
 
@@ -282,14 +302,16 @@ def read_table(data):
     _, pos = varint(footer, pos)
     index_offset, pos = varint(footer, pos)
     index_size, pos = varint(footer, pos)
-    seen = set()
+    read_to = 0
     for _, handle in read_block(data, index_offset, index_size):
         block_offset, p = varint(handle, 0)
         block_size, p = varint(handle, p)
-        # No real table does this; one built to would be read many times over.
-        if block_offset in seen:
-            raise ValueError("a data block is listed twice")
-        seen.add(block_offset)
+        # A real table lists its blocks in file order, each after the last.
+        # One built to list a block twice, or blocks that overlap, would be
+        # read many times over.
+        if block_offset < read_to:
+            raise ValueError("a data block is listed twice or overlaps another")
+        read_to = block_offset + block_size
         for internal_key, value in read_block(data, block_offset, block_size):
             trailer = struct.unpack("<Q", internal_key[-8:])[0]
             yield trailer >> 8, trailer & 0xFF, internal_key[:-8], value
@@ -327,13 +349,17 @@ def read_log(data):
             yield sequence + i, entry_kind, key, value
 
 
-def leveldb_entries(directory, problems, label=None):
+def leveldb_entries(directory, problems, label=None, deadline=math.inf):
     """Every record in a LevelDB directory, newest and oldest alike.
 
     Tolerates a file changing underfoot. A file (or the directory) that could
     not be read gets a line in `problems`, naming it under `label` (default:
     the directory's own name), and the other files are still read: what the
     caller concludes from them may then be out of date, and it can say so.
+
+    The files are whatever was found on disk, so the work is bounded: at most
+    MAX_LEVELDB_ENTRIES are taken from one file, and no file is started after
+    `deadline` (a time.monotonic() value).
     """
     label = label or os.path.basename(directory)
     try:
@@ -352,11 +378,20 @@ def leveldb_entries(directory, problems, label=None):
         path = os.path.join(directory, name)
         if not reader or not os.path.isfile(path):  # a FIFO would block the read
             continue
+        if time.monotonic() > deadline:
+            problems.append(f"{label}: not all read: {OUT_OF_TIME}")
+            return
         try:
             if os.path.getsize(path) > MAX_LEVELDB_FILE:
                 raise ValueError("too large to be a LevelDB file; skipped")
             with open(path, "rb") as f:
-                yield from reader(f.read())
+                data = f.read()
+            for count, entry in enumerate(reader(data)):
+                if count >= MAX_LEVELDB_ENTRIES:
+                    raise ValueError(
+                        "more entries than any real LevelDB file; the rest skipped"
+                    )
+                yield entry
         except FileNotFoundError:
             continue  # compacted away since the directory was listed
         except OSError as e:
@@ -365,10 +400,12 @@ def leveldb_entries(directory, problems, label=None):
             problems.append(f"{label}/{name}: {type(e).__name__}: {e}")
 
 
-def leveldb_dict(directory, problems, label=None):
+def leveldb_dict(directory, problems, label=None, deadline=math.inf):
     """The database's current contents: the newest live value of each key."""
     newest = {}
-    for sequence, kind, key, value in leveldb_entries(directory, problems, label):
+    for sequence, kind, key, value in leveldb_entries(
+        directory, problems, label, deadline
+    ):
         if key not in newest or newest[key][0] < sequence:
             newest[key] = (sequence, kind, value)
     return {k: v for k, (_, kind, v) in newest.items() if kind == 1}
@@ -396,6 +433,8 @@ def load_json(path, problems=None):
             if os.path.lexists(path):
                 raise ValueError("not a regular file")
             return None
+        if os.path.getsize(path) > MAX_JSON_FILE:
+            raise ValueError("too large to be one of Chrome's files; not read")
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
@@ -419,6 +458,23 @@ def dig(obj, *keys):
 def text(value):
     """`value` if it is a non-empty string, else None: Chrome's files are read as found."""
     return value if isinstance(value, str) and value else None
+
+
+def plain(value, items=16):
+    """`value` as a report can hold it whatever a file had there.
+
+    A number, true, false or null stays; a string is cut to 200 characters; a
+    list keeps its first `items` entries, each made plain, with a list or
+    object inside it replaced by "?"; an object is "?". Printing and encoding
+    the report then cannot be made slow, or to recurse until Python gives up.
+    """
+    if isinstance(value, str):
+        return value[:200]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, list):
+        return ["?" if isinstance(v, (list, dict)) else plain(v) for v in value[:items]]
+    return "?"
 
 
 def home():
@@ -628,7 +684,7 @@ def user_data_dirs(running, cache=False, scan=()):
     return sorted(dirs)
 
 
-def describe(udd, running, errors):
+def describe(udd, running, errors, deadline=math.inf):
     """One user-data-dir's entry in the report, or None if it is not a browser's.
 
     Whatever could not be read is appended to `errors`, one entry per file or
@@ -667,7 +723,7 @@ def describe(udd, running, errors):
             problem(f"{dirname}: its info_cache entry is not an object")
         else:
             try:
-                profile = describe_profile(udd, dirname, info, problem)
+                profile = describe_profile(udd, dirname, info, problem, deadline)
             except Exception as e:  # noqa: BLE001
                 # The backstop for a shape nobody thought of: it costs this
                 # profile, not its neighbours.
@@ -675,7 +731,9 @@ def describe(udd, running, errors):
                 continue
             profile["windows_open"] = bool(browser) and dirname in open_profiles
             profiles.append(profile)
-    store = password_store(udd, [p["dir"] for p in profiles if p["exists"]], browser)
+    store = password_store(
+        udd, [p["dir"] for p in profiles if p["exists"]], browser, deadline
+    )
     for unreadable in store["unreadable"]:
         problem(f"{unreadable['file']}: {unreadable['error']}")
     return {
@@ -722,6 +780,12 @@ ENCRYPTED_COLUMNS = [
 
 
 QUERY_SECONDS = 2  # for one database; real ones answer in milliseconds
+# For all the databases and LevelDB stores of one report together: these
+# are files of unknown make, and each has its own limit only.
+REPORT_READ_SECONDS = 30
+# The values looked at are cookies, passwords and tokens, a few KiB at most.
+# With this no single step of a query can be made to build something huge.
+MAX_SQL_VALUE = 1 << 20
 
 
 def password_store_flag(opts):
@@ -730,7 +794,7 @@ def password_store_flag(opts):
     return opts.get("--password-store", "").split(" ")[0] or None
 
 
-def value_tags(path, table, column):
+def value_tags(path, table, column, deadline=math.inf):
     """Counter of the stores named by the tags of the non-empty values in one column.
 
     Values with no known tag are counted as "other"; neither they nor any
@@ -741,16 +805,44 @@ def value_tags(path, table, column):
     or miss the newest rows, and rows still only in a -wal file are not seen.
 
     The file is whatever was found on disk. A query that runs longer than
-    QUERY_SECONDS is interrupted (a "table" may be a view built to never end),
-    and the answer has at most one row per known tag.
+    QUERY_SECONDS, or past `deadline` (a time.monotonic() value), is
+    interrupted: a "table" may be a view built to never end. The clock is
+    looked at between the steps of SQLite's virtual machine, so no one step
+    may be slow either. Only a plain table's stored column is read: a view
+    or a generated column is an expression of its author's choosing, and one
+    step of it can take minutes within any limit on sizes. Values are held
+    to MAX_SQL_VALUE bytes besides. The answer has at most one row per known
+    tag.
     """
+    if time.monotonic() > deadline:
+        raise TimeoutError(f"not read: {OUT_OF_TIME}")
+    deadline = min(deadline, time.monotonic() + QUERY_SECONDS)
     # As bytes: a path that is not UTF-8 cannot be quoted as text.
     uri = "file:" + urllib.parse.quote(os.fsencode(path)) + "?mode=ro&immutable=1"
     con = sqlite3.connect(uri, uri=True)
-    deadline = time.monotonic() + QUERY_SECONDS
-    con.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
     known = ", ".join(f"x'{tag.hex()}'" for tag in STORE_BY_TAG)
     try:
+        con.set_progress_handler(lambda: time.monotonic() > deadline, 100)
+        if hasattr(con, "setlimit"):  # Python 3.11
+            con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQL_VALUE)
+        # Defence in depth: functions and virtual tables that a schema may
+        # not use unasked.
+        con.execute("PRAGMA trusted_schema=OFF")
+        kinds = con.execute(
+            "SELECT type FROM sqlite_master WHERE name = ? COLLATE NOCASE", (table,)
+        ).fetchall()
+        if not kinds:  # in SQLite's own words; a -wal file may explain it
+            raise ValueError(f"no such table: {table}")
+        if kinds != [("table",)]:
+            raise ValueError(f"{table} is a {kinds[0][0]} here, not a table")
+        # The last field is 0 for a stored, visible column.
+        hidden = [
+            row[6]
+            for row in con.execute(f"PRAGMA table_xinfo([{table}])")
+            if row[1].lower() == column.lower()
+        ]
+        if hidden and hidden != [0]:
+            raise ValueError(f"{table}.{column} is not a stored column here")
         # Names in [brackets], not "quotes": SQLite takes a quoted name it
         # does not know for a string, and would count the rows of a table
         # that has lost the column as untagged instead of failing.
@@ -767,7 +859,7 @@ def value_tags(path, table, column):
     return tags
 
 
-def password_store(udd, profile_dirs, browser):
+def password_store(udd, profile_dirs, browser, deadline=math.inf):
     """Which store a user-data-dir's secrets were encrypted with, and what its browser was told.
 
     flag          the running browser's --password-store= value; None when
@@ -785,14 +877,21 @@ def password_store(udd, profile_dirs, browser):
                   values; whether they do cannot be told without reading it
     disagreement  None, or why this directory needs a look: mixed data, or
                   data from another store than the flag asks for
+
+    A database is read once however many names lead to it (profile names
+    may be links to one directory), and none is started after `deadline`.
     """
-    values, unreadable, wal_unread = Counter(), [], []
+    values, unreadable, wal_unread, seen = Counter(), [], [], set()
     for dirname in profile_dirs:
         for rel, table, column in ENCRYPTED_COLUMNS:
             path = os.path.join(udd, dirname, rel)
             wal = False
             try:
-                size = os.path.getsize(path)
+                st = os.stat(path)
+                if (st.st_dev, st.st_ino) in seen:
+                    continue  # counted already, under another name
+                seen.add((st.st_dev, st.st_ino))
+                size = st.st_size
                 try:
                     wal_stat = os.stat(path + "-wal")
                     wal = stat.S_ISREG(wal_stat.st_mode) and wal_stat.st_size > 0
@@ -802,7 +901,7 @@ def password_store(udd, profile_dirs, browser):
                     wal_unread.append(os.path.join(dirname, rel))
                 if not size:
                     continue  # created but never written to
-                values += value_tags(path, table, column)
+                values += value_tags(path, table, column, deadline)
             except FileNotFoundError:
                 continue
             except Exception as e:  # noqa: BLE001
@@ -875,7 +974,7 @@ def password_store_notes(report):
     return notes
 
 
-def describe_profile(udd, dirname, info, problem):
+def describe_profile(udd, dirname, info, problem, deadline=math.inf):
     path = os.path.join(udd, dirname)
     problems = []
     prefs = load_json(os.path.join(path, "Preferences"), problems)
@@ -892,7 +991,9 @@ def describe_profile(udd, dirname, info, problem):
     accounts = dig(prefs, "account_info")
     exists = os.path.isdir(path)
     extension = (
-        extension_state(path, prefs, problems) if exists else {"installed": False}
+        extension_state(path, prefs, problems, deadline)
+        if exists
+        else {"installed": False}
     )
     for p in problems:
         problem(f"{dirname}/{p}")
@@ -939,6 +1040,61 @@ def open_files(proc):
     return files
 
 
+def owner(path):
+    """The uid that owns `path` itself (a link, not what it points to), or None."""
+    try:
+        return os.lstat(path).st_uid
+    except OSError:
+        return None
+
+
+def exited(proc):
+    """Whether the process at /proc/<pid> `proc` is gone or is a zombie.
+
+    A zombie keeps its pid until its parent collects it, and holds nothing.
+    A process whose first thread has exited while others run looks the same
+    in `stat`, and is very much alive: it still has its threads listed.
+    """
+    try:
+        with open(proc + "/stat", "rb") as f:
+            if f.read().rpartition(b")")[2].split()[:1] != [b"Z"]:
+                return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # there, and not ours to read
+    try:
+        return len(os.listdir(proc + "/task")) <= 1
+    except OSError:
+        return True
+
+
+def namespaced_holder(pid, udd, proc_root):
+    """The pid here of a process that is `pid` inside a pid namespace of its
+    own and has files open under `udd`, or None.
+
+    A browser in a sandbox (flatpak) writes its inner pid in the lock. When
+    running_browsers() did not connect that browser with this directory, the
+    number names nothing here, or some unrelated process.
+    """
+    for status in glob.glob(os.path.join(proc_root, "[0-9]*", "status")):
+        try:
+            with open(status, errors="replace") as f:
+                inner = [
+                    p
+                    for line in f
+                    if line.startswith("NSpid:")
+                    for p in line.split()[2:]
+                ]
+        except OSError:
+            continue  # exited, or not ours to read
+        if str(pid) in inner:
+            files = open_files(os.path.dirname(status)) or []
+            if any(f.startswith(udd + os.sep) for f in files):
+                return int(os.path.basename(os.path.dirname(status)))
+    return None
+
+
 def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
     """What `udd`/SingletonLock says, judged against `browser`, the entry
     running_browsers() has for this directory (None: no browser found on it).
@@ -951,13 +1107,15 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
                              either has files open in the directory (a
                              Chromium-based browser under another name, say;
                              this is a hint, any program with a file open
-                             there qualifies) or could not be inspected
-                             (another user's process); no browser found on
-                             the directory
-               "stale"       names this host and a pid that is not running, or
-                             is running and seen not to be using this
-                             directory (pids are reused); no browser on the
-                             directory
+                             there qualifies), or could not be inspected
+                             although it belongs to the lock's owner, or is
+                             that pid only inside its own pid namespace; no
+                             browser found on the directory
+               "stale"       names this host and a pid that is not running
+                             (or is a zombie), or is running and seen not to
+                             be using this directory, or belongs to another
+                             user than the lock (pids are reused); no browser
+                             on the directory
                "other_host"  names another hostname, so its pid means nothing
                              here: a shared or copied home directory, or a
                              browser in a container with its own hostname
@@ -970,7 +1128,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
                "unreadable"  could not be read
     target     the link's text, None when there is no link to read
     hostname, pid  parsed from it (None when it does not parse)
-    pid_alive  whether that pid exists under `proc_root`; None when not judged
+    pid_alive  whether that pid is a process under `proc_root` that has not
+               exited; None when not judged
     detail     one sentence for a person, None for "none" and "live"
     """
     out = dict.fromkeys(("state", "target", "hostname", "pid", "pid_alive", "detail"))
@@ -982,7 +1141,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
         browser = None  # it exited after the running browsers were listed
     path = os.path.join(udd, "SingletonLock")
     try:
-        if not stat.S_ISLNK(os.lstat(path).st_mode):
+        lock_stat = os.lstat(path)
+        if not stat.S_ISLNK(lock_stat.st_mode):
             return result("malformed", "it is not a symbolic link")
         target = os.readlink(path)
     except FileNotFoundError:
@@ -1023,7 +1183,7 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
     if pid in pids:
         return result("live", pid_alive=True)
     holder = os.path.join(proc_root, str(pid))
-    alive = os.path.lexists(holder)
+    alive = os.path.lexists(holder) and not exited(holder)
     held = False
     if not alive:
         what = f"pid {pid} is not running"
@@ -1042,7 +1202,16 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
         except (OSError, ValueError):
             in_use = False  # exited, or not ours to read
         files = open_files(holder)
-        if files is None:
+        if files is None and exited(holder):
+            alive = False  # it went while being looked at
+            what = f"pid {pid} is not running"
+        elif files is None and owner(holder) not in (None, lock_stat.st_uid):
+            # The usual case of a pid that cannot be inspected: after a
+            # reboot an old lock's number belongs to some system process.
+            what = (
+                f"pid {pid} is another user's process, which cannot have made this lock"
+            )
+        elif files is None:
             # Staleness is a claim about that process; without a look at it
             # there is nothing to base the claim on.
             held = True
@@ -1062,6 +1231,16 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
             f"{browser['pid']} and {what}",
             pid_alive=alive,
         )
+    if not held:
+        outer = namespaced_holder(pid, udd, proc_root)
+        if outer:
+            return result(
+                "held",
+                f"it names {target}, which is pid {outer} as seen inside its own "
+                "pid namespace, and that process has files open in this "
+                "directory but was not recognised as its browser",
+                pid_alive=True,
+            )
     return result(
         "held" if held else "stale", f"it names {target}, and {what}", pid_alive=alive
     )
@@ -1123,7 +1302,7 @@ def lock_notes(report):
 # --- the Claude in Chrome extension ------------------------------------------
 
 
-def extension_state(profile_path, prefs, problems):
+def extension_state(profile_path, prefs, problems, deadline=math.inf):
     """What Chrome and the extension itself record about Claude in Chrome in one profile.
 
     `prefs` is the profile's Preferences as already loaded (or None).
@@ -1144,7 +1323,7 @@ def extension_state(profile_path, prefs, problems):
         or (text(entry.get("path")) or "").rpartition("/")[2].split("_")[0]
         or None,
         "enabled": not reasons and entry.get("state", 1) == 1,
-        "disable_reasons": reasons,
+        "disable_reasons": plain(reasons),
     }
     store = os.path.join(profile_path, "Local Extension Settings", EXTENSION_ID)
     if not os.path.isdir(store):
@@ -1156,15 +1335,15 @@ def extension_state(profile_path, prefs, problems):
         except (KeyError, ValueError):
             return None
 
-    storage = leveldb_dict(store, problems, "Local Extension Settings")
+    storage = leveldb_dict(store, problems, "Local Extension Settings", deadline)
     failure = value(b"lastAuthFailureReason")
     uuid, org = value(b"accountUuid"), value(b"tokenOrg")
     out.update(
         {
             "account_uuid": uuid if isinstance(uuid, str) else None,
-            "org_uuid": org.get("uuid") if isinstance(org, dict) else None,
+            "org_uuid": text(org.get("uuid")) if isinstance(org, dict) else None,
             "signed_in": b"tokenScope" in storage and not failure,
-            "auth_failure": failure,
+            "auth_failure": plain(failure),
             "browser_name": text(value(b"bridgeDisplayName"))
             or text(value(b"bridgeDefaultDisplayName")),
             "device_id": text(value(b"bridgeDeviceId")),
@@ -1180,7 +1359,7 @@ EMAIL = re.compile(
 )
 
 
-def emails_for(uuids, profile_paths, problems):
+def emails_for(uuids, profile_paths, problems, deadline=math.inf):
     """{account uuid: (email, where it was found)} for as many of `uuids` as this machine can name.
 
     ~/.claude.json states its pair outright. The site-data match is a best
@@ -1203,7 +1382,7 @@ def emails_for(uuids, profile_paths, problems):
         )
         if not os.path.isdir(idb):
             continue
-        for _, _, _, blob in leveldb_entries(idb, problems, tilde(idb)):
+        for _, _, _, blob in leveldb_entries(idb, problems, tilde(idb), deadline):
             for data in (
                 (blob, blob.replace(b"\0", b"")) if b"@\0" in blob else (blob,)
             ):  # UTF-16 strings too
@@ -1239,11 +1418,14 @@ def collect(cache=False, scan=()):
             errors.append(
                 {"user_data_dir": None, "error": f"--scan {d}: not a directory"}
             )
-    for udd in user_data_dirs(running, cache, scan):
+    found = user_data_dirs(running, cache, scan)
+    # The clock starts after the search: a slow --scan is the user's own.
+    deadline = time.monotonic() + REPORT_READ_SECONDS
+    for udd in found:
         # Chrome's files are read as found, whatever shape they are in. One
         # directory this cannot make sense of must not cost the whole report.
         try:
-            d = describe(udd, running, errors)
+            d = describe(udd, running, errors, deadline)
         except Exception as e:  # noqa: BLE001
             errors.append({"user_data_dir": udd, "error": f"{type(e).__name__}: {e}"})
             continue
@@ -1270,6 +1452,7 @@ def collect(cache=False, scan=()):
                 if p["exists"]
             ],
             problems,
+            deadline,
         )
     except Exception as e:  # noqa: BLE001
         emails = {}

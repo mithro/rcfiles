@@ -23,6 +23,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -228,6 +229,21 @@ def test_hostile():
         )
         write(os.path.join(config, "corrupt", "Local State"), '{"profile": {"info_')
         write(os.path.join(config, "corrupt", "Default", "Preferences"), {})
+        # Values that are copied into the report, nested deeper than Python
+        # will recurse and (the extension's own) not a simple value at all.
+        deep = os.path.join(config, "deep")
+        write(os.path.join(deep, "Local State"), {})
+        write(
+            os.path.join(deep, "Default", "Preferences"),
+            json.dumps(extension(disable_reasons="NESTED")).replace(
+                '"NESTED"', "[" * 3000 + "]" * 3000
+            ),
+        )
+        storage(
+            os.path.join(deep, "Default"),
+            lastAuthFailureReason={"a": ["b" * 1000] * 50},
+            tokenOrg={"uuid": [[["x"]]]},
+        )
         # LevelDB stores with one good file and one that is not LevelDB.
         ldb = os.path.join(config, "ldb", "Default")
         user_data_dir(os.path.join(config, "ldb"), {"Default": ({}, extension())})
@@ -303,6 +319,40 @@ def test_hostile():
                 ["~/.config/mixed", "Profile 1/Preferences"],
                 ["~/.config/mixed", "Profile 2"],
             ],
+        )
+        deep_ext = dirs["~/.config/deep"]["Default"]["claude_extension"]
+        check(
+            "hostile: a value nested 3000 deep is cut down, and every format still prints",
+            (
+                deep_ext["enabled"],
+                deep_ext["disable_reasons"],
+                deep_ext["auth_failure"],
+                deep_ext["org_uuid"],
+                json.loads(as_json)["user_data_dirs"] != [],
+                max(len(line) for line in table.splitlines()) < 2000,
+            ),
+            (False, ["?"], "?", None, True, True),
+        )
+        check(
+            "plain: scalars stay, strings and lists are cut, containers inside are '?'",
+            cp.plain([1, None, True, "x" * 300, [2], {"a": 1}, *range(20)]),
+            [1, None, True, "x" * 200, "?", "?", *range(10)],
+        )
+        limit, cp.MAX_JSON_FILE = cp.MAX_JSON_FILE, 10
+        try:
+            got = (
+                cp.load_json(
+                    os.path.join(config, "deep", "Default", "Preferences"),
+                    problems := [],
+                ),
+                problems,
+            )
+        finally:
+            cp.MAX_JSON_FILE = limit
+        check(
+            "hostile: a JSON file far larger than Chrome writes is not read",
+            (got[0], [p.split(": ")[:2] for p in got[1]]),
+            (None, [["Preferences", "ValueError"]]),
         )
         check(
             "hostile: a store with an unreadable file still gives what the others hold",
@@ -437,6 +487,32 @@ def test_hostile():
         (got, [p.split(": ")[0] for p in problems], "listed twice" in problems[0]),
         ({b"a": b"v"}, [os.path.basename(tmp) + "/000004.ldb"], True),
     )
+    # Blocks at different offsets that share their bytes: each would be read.
+    write(
+        os.path.join(tmp, "000004.ldb"),
+        table_file({b"a": (5, b"v")}, compress=False, extra=[(1, 3), (2, 2)]),
+    )
+    problems = []
+    check(
+        "leveldb: a table whose blocks overlap is read up to the first that does",
+        (cp.leveldb_dict(tmp, problems), ["overlaps" in p for p in problems]),
+        ({b"a": b"v"}, [True]),
+    )
+    bombs = {
+        "more than it declares": varint(3) + b"\x08abc" + b"\x09\x03" * 50,
+        "more than any real block": varint(1 << 40) + b"\x08abc",
+    }
+    got = {}
+    for name, bomb in bombs.items():
+        try:
+            got[name] = len(cp.snappy_decompress(bomb))
+        except ValueError:
+            got[name] = "ValueError"
+    check(
+        "snappy: a block that unpacks past its declared or any sane length is refused",
+        got,
+        dict.fromkeys(bombs, "ValueError"),
+    )
     # A file that is listed and cannot be opened (root opens anything).
     locked = os.path.join(tmp, "000010.ldb")
     write(locked, b"x")
@@ -453,6 +529,34 @@ def test_hostile():
         if os.geteuid()
         else "skipped as root",
     )
+    many = tempfile.mkdtemp(dir=TMP)
+    write(
+        os.path.join(many, "000003.log"),
+        log_file({b"k%d" % i: b"v" for i in range(50)}),
+    )
+    write(os.path.join(many, "000005.log"), log_file({b"late": b"v"}, sequence=99))
+    limit, cp.MAX_LEVELDB_ENTRIES = cp.MAX_LEVELDB_ENTRIES, 10
+    problems = []
+    try:
+        got = cp.leveldb_dict(many, problems, "db")
+    finally:
+        cp.MAX_LEVELDB_ENTRIES = limit
+    check(
+        "leveldb: a file with more entries than the limit is cut there and reported",
+        (sorted(got)[:2], len(got), [p.split(": ")[0] for p in problems]),
+        ([b"k0", b"k1"], 11, ["db/000003.log"]),
+    )
+    problems = []
+    check(
+        "leveldb: no file is started once the report's time is used up",
+        (cp.leveldb_dict(many, problems, "db", time.monotonic() - 1), len(problems)),
+        ({}, 1),
+    )
+    try:
+        got = cp.snappy_decompress(varint(9) + b"\x08abc")
+    except ValueError:
+        got = "ValueError"
+    check("snappy: a block shorter than it declares is refused", got, "ValueError")
     problems = []
     check(
         "leveldb: a directory that cannot be listed is a problem, not an exception",
@@ -559,10 +663,11 @@ def snappy_literal(data):
     )
 
 
-def table_file(entries, compress, repeat=1):
+def table_file(entries, compress, repeat=1, extra=()):
     """A LevelDB .ldb: one data block, {key: (sequence, value or None for a deletion)}.
 
-    `repeat` lists that block so many times in the index, as no real table does.
+    `repeat` lists that block so many times in the index, and `extra` adds
+    (offset, size) entries after it, as no real table does.
     """
 
     def block(pairs):
@@ -577,7 +682,10 @@ def table_file(entries, compress, repeat=1):
         (key + struct.pack("<Q", seq << 8 | (value is not None)), value or b"")
         for key, (seq, value) in sorted(entries.items())
     )
-    index = block([(b"\xff", varint(0) + varint(len(data) - 5))] * repeat)
+    index = block(
+        [(b"\xff", varint(0) + varint(len(data) - 5))] * repeat
+        + [(b"\xff", varint(offset) + varint(size)) for offset, size in extra]
+    )
     handles = varint(0) + varint(0) + varint(len(data)) + varint(len(index) - 5)
     return data + index + handles.ljust(40, b"\0") + bytes.fromhex("57fb808b247547db")
 
@@ -1355,6 +1463,33 @@ def test_password_store_hostile():
         empty = os.path.join(config, "fresh", "Default", "Login Data")
         write(empty, b"")
         write(empty + "-wal", b"\0" * 32)  # stands in for a first transaction
+        # An endless view again, each row of which takes seconds to build:
+        # the clock is only looked at between rows' steps.
+        heavy = os.path.join(config, "heavy", "Default", "Cookies")
+        os.makedirs(os.path.dirname(heavy))
+        con = sqlite3.connect(heavy)
+        con.execute(
+            "CREATE VIEW cookies AS WITH RECURSIVE n(i) AS"
+            " (SELECT 1 UNION ALL SELECT i + 1 FROM n)"
+            " SELECT CAST(replace(hex(zeroblob(20000000)), '0', 'ab') AS BLOB)"
+            " AS encrypted_value FROM n"
+        )
+        con.commit()
+        con.close()
+        # Profile names that are links to one directory: its databases are
+        # one set, to be read and counted once.
+        links = os.path.join(config, "links")
+        user_data_dir(
+            links,
+            {
+                d: ({}, None)
+                for d in ("Default", *(f"Profile {i}" for i in range(1, 6)))
+            },
+        )
+        write(os.path.join(links, "Default", "Preferences"), {})
+        cookies(os.path.join(links, "Default", "Cookies"), b"v10")
+        for i in range(1, 6):
+            os.symlink("Default", os.path.join(links, f"Profile {i}"))
         # Beside a database that is all there: an empty -wal (SQLite leaves
         # one after a truncating checkpoint) and a directory of that name.
         # Neither holds anything unread.
@@ -1364,15 +1499,39 @@ def test_password_store_hostile():
         account = os.path.join(config, "fresh", "Default", "Login Data For Account")
         secrets_db(account, "logins", "password_value", [b"v11" + CIPHERTEXT])
         os.makedirs(account + "-wal")
-        for name in ("nocolumn", "slow", "fresh"):
+        # A real table, with a value no cookie is the size of and a column
+        # that is an expression.
+        odd = os.path.join(config, "odd", "Default")
+        secrets_db(
+            os.path.join(odd, "Cookies"),
+            "cookies",
+            "encrypted_value",
+            [b"v10" * (1 << 20)],
+        )
+        os.makedirs(odd, exist_ok=True)
+        con = sqlite3.connect(os.path.join(odd, "Login Data"))
+        con.execute(
+            "CREATE TABLE logins (x, password_value BLOB AS (CAST('v10' || x AS BLOB)))"
+        )
+        con.execute("INSERT INTO logins (x) VALUES ('a')")
+        con.commit()
+        con.close()
+        write(os.path.join(config, "odd", "Local State"), {"os_crypt": {}})
+        write(os.path.join(odd, "Preferences"), {})
+        for name in ("nocolumn", "slow", "fresh", "heavy"):
             write(os.path.join(config, name, "Local State"), {"os_crypt": {}})
             write(os.path.join(config, name, "Default", "Preferences"), {})
         write(os.path.join(latin, "Local State"), {"os_crypt": {}})
         write(os.path.join(latin, "Default", "Preferences"), {})
         seconds, cp.QUERY_SECONDS = cp.QUERY_SECONDS, 0.2
         try:
+            started = time.monotonic()
             report = cp.collect()
+            took = time.monotonic() - started
             table = run()
+            late = cp.password_store(
+                links, ["Default"], None, deadline=time.monotonic() - 1
+            )
         finally:
             cp.QUERY_SECONDS = seconds
             sizes = (os.path.getsize(fresh), os.path.getsize(empty))
@@ -1402,6 +1561,62 @@ def test_password_store_hostile():
                 [("Default/Cookies", True, True)],
             ),
         )
+        by_name = {
+            os.path.basename(d["user_data_dir"]): d["password_store"]
+            for d in report["user_data_dirs"]
+        }
+        check(
+            "password store: a view with one slow step is refused, not waited for",
+            (
+                [u["error"].split(": ")[0] for u in by_name["heavy"]["unreadable"]],
+                took < 10,
+            ),
+            (["ValueError"], True),
+        )
+        check(
+            "password store: an oversized value and a generated column are refused",
+            (
+                by_name["odd"]["on_disk"],
+                sorted(
+                    (u["file"], u["error"].split(": ")[0])
+                    for u in by_name["odd"]["unreadable"]
+                ),
+            ),
+            (
+                None,
+                [
+                    ("Default/Cookies", "DataError"),
+                    ("Default/Login Data", "ValueError"),
+                ],
+            ),
+        )
+        seconds, cp.REPORT_READ_SECONDS = cp.REPORT_READ_SECONDS, -1
+        try:
+            hurried = cp.collect()
+        finally:
+            cp.REPORT_READ_SECONDS = seconds
+        check(
+            "password store: a report out of time reads no database, and says so",
+            {
+                u["error"].split(": ")[0]
+                for d in hurried["user_data_dirs"]
+                for u in d["password_store"]["unreadable"]
+            },
+            {"TimeoutError"},
+        )
+        check(
+            "password store: a database reached under six profile names is counted once",
+            (by_name["links"]["values"]["basic"], by_name["links"]["unreadable"]),
+            (1, []),
+        )
+        check(
+            "password store: no database is started once the report's time is used up",
+            (
+                late["on_disk"],
+                [(u["file"], u["error"].split(": ")[0]) for u in late["unreadable"]],
+            ),
+            (None, [("Default/Cookies", "TimeoutError")]),
+        )
         check(
             "password store: a lost column, an endless view and a non-UTF-8 path",
             {
@@ -1415,11 +1630,12 @@ def test_password_store_hostile():
                     [p["dir"] for p in d["profiles"]],
                 )
                 for d in report["user_data_dirs"]
-                if os.path.basename(d["user_data_dir"]) != "fresh"
+                if os.path.basename(d["user_data_dir"])
+                not in ("fresh", "heavy", "links", "odd")
             },
             {
                 b"nocolumn": (None, 0, ["OperationalError"], ["Default"]),
-                b"slow": (None, 0, ["OperationalError"], ["Default"]),
+                b"slow": (None, 0, ["ValueError"], ["Default"]),
                 b"caf\xe9": ("keyring", 0, [], ["Default"]),
             },
         )
@@ -1430,7 +1646,7 @@ def test_password_store_hostile():
                 for n in table.splitlines()
                 if n.startswith("Could not read")
             ),
-            ["Default/Cookies", "Default/Cookies", "Default/Cookies"],
+            ["Default/Cookies"] * 5 + ["Default/Login Data"],
         )
 
 
@@ -1442,13 +1658,15 @@ def test_singleton_lock():
     proc = os.path.join(home, "proc")
     chrome = os.path.join(home, "chrome")
 
-    def process(pid, exe, cmdline, status="", fds=True):
+    def process(pid, exe, cmdline, status="", fds=True, state="S"):
         os.makedirs(os.path.join(proc, pid, "fd") if fds else os.path.join(proc, pid))
         os.symlink(exe, os.path.join(proc, pid, "exe"))
         os.symlink(home, os.path.join(proc, pid, "cwd"))
         write(os.path.join(proc, pid, "cmdline"), cmdline)
         write(os.path.join(proc, pid, "environ"), f"HOME={home}\0")
         write(os.path.join(proc, pid, "status"), f"Name:\tx\n{status}")
+        # The name may hold anything, brackets and spaces included.
+        write(os.path.join(proc, pid, "stat"), f"{pid} (a) b) {state} 1 1 1 0")
 
     def browser(pid, name, status="", exe="/opt/google/chrome/chrome"):
         udd = os.path.join(chrome, name)
@@ -1499,6 +1717,25 @@ def test_singleton_lock():
     # Another user's process: it exists, and nothing about it can be read.
     directory("hidden", f"{LOCK_HOST}-410")
     process("410", "/usr/bin/python3", "python3\0", fds=False)
+    # A process that has exited and not yet been collected by its parent.
+    directory("zombie", f"{LOCK_HOST}-420")
+    process("420", "/usr/bin/python3", "", state="Z")
+    # A browser in a pid namespace that was not connected with its directory
+    # (its executable is not one known by name): the lock holds its inner pid,
+    # which here is nobody, or somebody else.
+    nsheld = directory("nsheld", f"{LOCK_HOST}-7")
+    process("900", "/app/extra/browser", "/app/extra/browser\0", "NSpid:\t900\t7\n")
+    # Pid 7 in some other sandbox, with nothing open here: not the holder.
+    process("899", "/app/other/thing", "/app/other/thing\0", "NSpid:\t899\t7\n")
+    seven = directory("seven", f"{LOCK_HOST}-7")
+    # A process whose first thread has exited is a zombie by its state only.
+    directory("threads", f"{LOCK_HOST}-430")
+    process("430", "/usr/bin/python3", "python3\0", fds=False, state="Z")
+    for task in ("430", "431"):
+        os.makedirs(os.path.join(proc, "430", "task", task))
+    os.symlink(
+        os.path.join(nsheld, "Default", "LOCK"), os.path.join(proc, "900", "fd", "5")
+    )
     # A known browser on the directory, and the lock names another program
     # with a file open there: that is a mismatch, not a second holder.
     both = directory("heldbrowser", f"{LOCK_HOST}-610")
@@ -1579,6 +1816,47 @@ def test_singleton_lock():
         "lock: a running pid that cannot be inspected is not called stale",
         (brief("hidden"), "could not be inspected" in lock("hidden")["detail"]),
         (("held", LOCK_HOST, 410, True), True),
+    )
+    # ... unless it is another user's: that user cannot have made the link.
+    real_owner = cp.owner
+    cp.owner = lambda p: 0 if p.endswith("/410") else real_owner(p)
+    try:
+        got = (brief("hidden"), "another user's" in lock("hidden")["detail"])
+    finally:
+        cp.owner = real_owner
+    check(
+        "lock: a pid that now belongs to another user is stale",
+        got,
+        (("stale", LOCK_HOST, 410, True), True),
+    )
+    check(
+        "lock: a zombie holds nothing",
+        (brief("zombie"), "is not running" in lock("zombie")["detail"]),
+        (("stale", LOCK_HOST, 420, False), True),
+    )
+    check(
+        "lock: a pid that is the holder's inside its own namespace is held, not stale",
+        (brief("nsheld"), "pid 900" in lock("nsheld")["detail"]),
+        (("held", LOCK_HOST, 7, True), True),
+    )
+    check(
+        "lock: another sandbox's process with the same inner pid is not the holder",
+        (brief("seven"), cp.namespaced_holder(7, seven, proc)),
+        (("stale", LOCK_HOST, 7, False), None),
+    )
+    check(
+        "lock: a process whose first thread exited while others run is not a zombie",
+        (brief("threads"), cp.exited(os.path.join(proc, "430"))),
+        (("held", LOCK_HOST, 430, True), False),
+    )
+    check(
+        "lock: the process state is read past a name with brackets and spaces",
+        (
+            cp.exited(os.path.join(proc, "420")),
+            cp.exited(os.path.join(proc, "410")),
+            cp.exited(os.path.join(proc, "12345")),
+        ),
+        (True, False, True),
     )
     detail = lock("heldbrowser")["detail"]
     check(
@@ -1674,7 +1952,7 @@ def test_singleton_lock():
     check(
         "lock: every lock is still there, unchanged, after all three outputs",
         (snapshot() == before, len(before), len(states)),
-        (True, 19, 23),
+        (True, 23, 27),
     )
     check(
         "lock: json has a singleton_lock per user-data-dir",
@@ -1696,6 +1974,10 @@ def test_singleton_lock():
                 "sandboxed": "live",
                 "held": "held",
                 "hidden": "held",
+                "zombie": "stale",
+                "nsheld": "held",
+                "seven": "stale",
+                "threads": "held",
                 "heldbrowser": "mismatch",
                 "hostile": "other_host",
                 "child": "mismatch",
