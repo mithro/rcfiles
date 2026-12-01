@@ -199,6 +199,9 @@ PRUNE = {"node_modules", ".git", "Trash", "Steam"}
 # LevelDB writes tables of a few MiB and rolls its log at about 4 MiB; each
 # file is read whole, so anything far beyond that is refused, not loaded.
 MAX_LEVELDB_FILE = 256 << 20
+# Preferences and Local State are read whole too; a busy profile's run to
+# a few MiB.
+MAX_JSON_FILE = 64 << 20
 # A block is a few KiB unless one value is larger; Chrome's are far below this.
 MAX_LEVELDB_BLOCK = 64 << 20
 
@@ -404,6 +407,8 @@ def load_json(path, problems=None):
             if os.path.lexists(path):
                 raise ValueError("not a regular file")
             return None
+        if os.path.getsize(path) > MAX_JSON_FILE:
+            raise ValueError("too large to be one of Chrome's files; not read")
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
@@ -427,6 +432,23 @@ def dig(obj, *keys):
 def text(value):
     """`value` if it is a non-empty string, else None: Chrome's files are read as found."""
     return value if isinstance(value, str) and value else None
+
+
+def plain(value, items=16):
+    """`value` as a report can hold it whatever a file had there.
+
+    A number, true, false or null stays; a string is cut to 200 characters; a
+    list keeps its first `items` entries, each made plain, with a list or
+    object inside it replaced by "?"; an object is "?". Printing and encoding
+    the report then cannot be made slow, or to recurse until Python gives up.
+    """
+    if isinstance(value, str):
+        return value[:200]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, list):
+        return ["?" if isinstance(v, (list, dict)) else plain(v) for v in value[:items]]
+    return "?"
 
 
 def home():
@@ -1223,7 +1245,7 @@ def extension_state(profile_path, prefs, problems):
         or (text(entry.get("path")) or "").rpartition("/")[2].split("_")[0]
         or None,
         "enabled": not reasons and entry.get("state", 1) == 1,
-        "disable_reasons": reasons,
+        "disable_reasons": plain(reasons),
     }
     store = os.path.join(profile_path, "Local Extension Settings", EXTENSION_ID)
     if not os.path.isdir(store):
@@ -1243,7 +1265,7 @@ def extension_state(profile_path, prefs, problems):
             "account_uuid": uuid if isinstance(uuid, str) else None,
             "org_uuid": org.get("uuid") if isinstance(org, dict) else None,
             "signed_in": b"tokenScope" in storage and not failure,
-            "auth_failure": failure,
+            "auth_failure": plain(failure),
             "browser_name": text(value(b"bridgeDisplayName"))
             or text(value(b"bridgeDefaultDisplayName")),
             "device_id": text(value(b"bridgeDeviceId")),

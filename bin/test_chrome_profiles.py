@@ -229,6 +229,20 @@ def test_hostile():
         )
         write(os.path.join(config, "corrupt", "Local State"), '{"profile": {"info_')
         write(os.path.join(config, "corrupt", "Default", "Preferences"), {})
+        # Values that are copied into the report, nested deeper than Python
+        # will recurse and (the extension's own) not a simple value at all.
+        deep = os.path.join(config, "deep")
+        write(os.path.join(deep, "Local State"), {})
+        write(
+            os.path.join(deep, "Default", "Preferences"),
+            json.dumps(extension(disable_reasons="NESTED")).replace(
+                '"NESTED"', "[" * 3000 + "]" * 3000
+            ),
+        )
+        storage(
+            os.path.join(deep, "Default"),
+            lastAuthFailureReason={"a": ["b" * 1000] * 50},
+        )
         # LevelDB stores with one good file and one that is not LevelDB.
         ldb = os.path.join(config, "ldb", "Default")
         user_data_dir(os.path.join(config, "ldb"), {"Default": ({}, extension())})
@@ -304,6 +318,39 @@ def test_hostile():
                 ["~/.config/mixed", "Profile 1/Preferences"],
                 ["~/.config/mixed", "Profile 2"],
             ],
+        )
+        deep_ext = dirs["~/.config/deep"]["Default"]["claude_extension"]
+        check(
+            "hostile: a value nested 3000 deep is cut down, and every format still prints",
+            (
+                deep_ext["enabled"],
+                deep_ext["disable_reasons"],
+                deep_ext["auth_failure"],
+                json.loads(as_json)["user_data_dirs"] != [],
+                max(len(line) for line in table.splitlines()) < 2000,
+            ),
+            (False, ["?"], "?", True, True),
+        )
+        check(
+            "plain: scalars stay, strings and lists are cut, containers inside are '?'",
+            cp.plain([1, None, True, "x" * 300, [2], {"a": 1}, *range(20)]),
+            [1, None, True, "x" * 200, "?", "?", *range(10)],
+        )
+        limit, cp.MAX_JSON_FILE = cp.MAX_JSON_FILE, 10
+        try:
+            got = (
+                cp.load_json(
+                    os.path.join(config, "deep", "Default", "Preferences"),
+                    problems := [],
+                ),
+                problems,
+            )
+        finally:
+            cp.MAX_JSON_FILE = limit
+        check(
+            "hostile: a JSON file far larger than Chrome writes is not read",
+            (got[0], [p.split(": ")[:2] for p in got[1]]),
+            (None, [["Preferences", "ValueError"]]),
         )
         check(
             "hostile: a store with an unreadable file still gives what the others hold",
