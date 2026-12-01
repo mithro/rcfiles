@@ -59,8 +59,9 @@ Where each fact comes from:
                browser found running on the directory and with /proc, and only
                shows when something is off: in the running column and in a
                note under the table (see "singleton_lock" below for the
-               states). A lock from another hostname cannot be judged. This
-               tool never changes a lock.
+               states; several stale locks share one note). A lock from
+               another hostname cannot be judged. This tool never changes a
+               lock.
   claude ext   <profile>/Preferences (or Secure Preferences)
                -> extensions.settings.<extension id>; version from its manifest
   enabled      the same entry: an empty `disable_reasons` list means enabled
@@ -1038,16 +1039,30 @@ LOCK_NOTES = {
 
 
 def lock_notes(report):
-    """One line for each user-data-dir whose lock is anything but normal."""
-    notes = []
+    """The lines under the tables about locks that are anything but normal.
+
+    One line for each such user-data-dir, except that stale locks, which
+    every browser that did not exit cleanly leaves behind, are counted in a
+    single line once there is more than one: the running column already says
+    which directories they are, and --json has what each one names.
+    """
+    notes, stale = [], []
     for d in report["user_data_dirs"]:
         lock = d.get("singleton_lock") or {}
         if lock.get("state") in LOCK_NOTES:
             udd = d["user_data_dir"]
             if udd == home() or udd.startswith(home() + os.sep):
                 udd = "~" + udd[len(home()) :]
-            notes.append(f"{udd}: " + LOCK_NOTES[lock["state"]].format(**lock))
-    return notes
+            line = f"{udd}: " + LOCK_NOTES[lock["state"]].format(**lock)
+            (stale if lock["state"] == "stale" else notes).append(line)
+    if len(stale) > 1:
+        summary = (
+            f"{len(stale)} user-data-dirs have a stale SingletonLock (STALE LOCK "
+            "above): each names a process on this host that is gone or is not "
+            "using that directory (see --json)."
+        )
+        stale = [summary]
+    return notes + stale
 
 
 # --- the Claude in Chrome extension ------------------------------------------

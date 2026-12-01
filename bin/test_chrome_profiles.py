@@ -1601,9 +1601,21 @@ def test_singleton_lock():
         )
         notes = text.split("\n\n", 1)[1].splitlines()
         check(
-            f"lock: {kind} has one note per abnormal lock, none for a normal one",
-            sorted(n.split(":")[0].rpartition("/")[2] for n in notes),
-            sorted(k for k, v in states.items() if v not in ("none", "live")),
+            f"lock: {kind} has one note per abnormal lock, none for a normal or stale one",
+            sorted(
+                n.split(":")[0].rpartition("/")[2] for n in notes if n.startswith("~/")
+            ),
+            sorted(k for k, v in states.items() if v not in ("none", "live", "stale")),
+        )
+        check(
+            f"lock: {kind} counts the stale locks in one line, after the others",
+            [n for n in notes if "stale" in n],
+            [notes[-1]],
+        )
+        check(
+            f"lock: {kind} stale line gives the number and names no directory",
+            (notes[-1].split(" ")[0], "chrome/" in notes[-1]),
+            (str(list(states.values()).count("stale")), False),
         )
         check(
             f"lock: {kind} does not offer to clean anything",
@@ -1627,11 +1639,25 @@ def test_singleton_lock():
         len({cp.width(line) for line in table.split("\n\n")[0].splitlines()}),
         1,
     )
+    by_name = {
+        os.path.basename(d["user_data_dir"]): d for d in report["user_data_dirs"]
+    }
     check(
-        "lock: note says what the lock names and why it is stale",
-        "\n".join(n for n in table.splitlines() if n.startswith("~/chrome/dead:")),
-        f"~/chrome/dead: SingletonLock is stale: it names {LOCK_HOST}-999, "
-        "and pid 999 is not running.",
+        "lock: a lone stale lock keeps its own note, saying what it names and why",
+        [
+            n.rpartition("/chrome/")[2]
+            for n in cp.lock_notes(
+                {"user_data_dirs": [by_name["live"], by_name["dead"]]}
+            )
+        ],
+        [
+            f"dead: SingletonLock is stale: it names {LOCK_HOST}-999, and pid 999 is not running."
+        ],
+    )
+    check(
+        "lock: json still says what each stale lock names",
+        by_name["dead"]["singleton_lock"]["detail"],
+        f"it names {LOCK_HOST}-999, and pid 999 is not running",
     )
 
 
