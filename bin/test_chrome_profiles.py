@@ -1425,8 +1425,7 @@ def test_singleton_lock():
         write(os.path.join(proc, pid, "environ"), f"HOME={home}\0")
         write(os.path.join(proc, pid, "status"), f"Name:\tx\n{status}")
 
-    def browser(pid, name, status=""):
-        exe = "/opt/google/chrome/chrome"
+    def browser(pid, name, status="", exe="/opt/google/chrome/chrome"):
         udd = os.path.join(chrome, name)
         process(pid, exe, f"{exe}\0--user-data-dir={udd}\0", status)
 
@@ -1451,6 +1450,9 @@ def test_singleton_lock():
     browser("100", "live")
     browser("200", "mismatch")
     browser("300", "nolock")
+    # The headless shell takes no lock: for it, none is normal.
+    directory("shell")
+    browser("350", "shell", exe="/opt/cft/chrome-headless-shell")
     process("400", "/usr/bin/python3", "python3\0")
     # A browser in its own pid namespace names its inner pid in the lock.
     browser("500", "sandboxed", "NSpid:\t500\t2\n")
@@ -1645,7 +1647,7 @@ def test_singleton_lock():
     check(
         "lock: every lock is still there, unchanged, after all three outputs",
         (snapshot() == before, len(before), len(states)),
-        (True, 19, 21),
+        (True, 19, 22),
     )
     check(
         "lock: json has a singleton_lock per user-data-dir",
@@ -1661,6 +1663,7 @@ def test_singleton_lock():
                 "reused": "stale",
                 "otherhost": "other_host",
                 "nolock": "missing",
+                "shell": "none",
                 "mismatch": "mismatch",
                 "sandboxed": "live",
                 "held": "held",
@@ -1689,6 +1692,7 @@ def test_singleton_lock():
         "reused": "no, STALE LOCK",
         "otherhost": "no, lock: other host",
         "nolock": "pid 300, NO LOCK",
+        "shell": "pid 350",
         "mismatch": "pid 200, LOCK MISMATCH",
         "child": "pid 800, LOCK MISMATCH",
         "held": "no, lock held",

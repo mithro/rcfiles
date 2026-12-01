@@ -136,7 +136,7 @@ the tables leave them out and say how many were skipped.
 and "hostname" and "pid" its two halves (null when there is no link, or it does
 not parse); "pid_alive" is whether that pid exists here (null when not judged);
 "detail" is a sentence for a person, null when all is normal. "state" is one of
-  "none"        no lock and no browser
+  "none"        no lock, and no browser or a headless shell (it takes none)
   "live"        names this host and the browser running on the directory
   "held"        names this host and a running process that has files open in
                 the directory, but was not recognised as its browser
@@ -167,13 +167,12 @@ from collections import Counter
 
 EXTENSION_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"  # Claude in Chrome (Web Store)
 
-BROWSER_EXES = {
-    "chrome",
-    "chromium",
-    "chromium-browser",
-    "chrome-headless-shell",
-    "headless_shell",
-}
+# The old headless mode as its own binary. It takes no SingletonLock (seen
+# with Chrome for Testing's chrome-headless-shell 1248: a fresh directory gets
+# Default/ and DevToolsActivePort only), unlike `chrome --headless`, which is
+# the full browser and does.
+HEADLESS_SHELL_EXES = {"chrome-headless-shell", "headless_shell"}
+BROWSER_EXES = {"chrome", "chromium", "chromium-browser"} | HEADLESS_SHELL_EXES
 # Where a browser keeps its profiles when started without --user-data-dir:
 # (executable path prefix, directory relative to $XDG_CONFIG_HOME or to ~).
 DEFAULT_DIRS = [
@@ -937,7 +936,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
     """What `udd`/SingletonLock says, judged against `browser`, the entry
     running_browsers() has for this directory (None: no browser found on it).
 
-    state      "none"        no lock and no browser
+    state      "none"        no lock, and no browser on the directory or
+                             only a headless shell, which takes none
                "live"        names this host and the browser on the directory
                "held"        names this host and a running process that was
                              not recognised as the directory's browser, and
@@ -954,7 +954,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
                "other_host"  names another hostname, so its pid means nothing
                              here: a shared or copied home directory, or a
                              browser in a container with its own hostname
-               "missing"     a browser is running on the directory, no lock
+               "missing"     a browser that takes a lock is running on the
+                             directory, and there is none
                "mismatch"    a browser is running on the directory, and the
                              lock names this host but some other pid (the
                              detail says what that pid is doing)
@@ -978,7 +979,7 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
             return result("malformed", "it is not a symbolic link")
         target = os.readlink(path)
     except FileNotFoundError:
-        if browser:
+        if browser and os.path.basename(browser["exe"]) not in HEADLESS_SHELL_EXES:
             return result(
                 "missing", f"browser pid {browser['pid']} is running without one"
             )
