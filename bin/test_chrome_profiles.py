@@ -228,6 +228,16 @@ def test_hostile():
         )
         write(os.path.join(config, "corrupt", "Local State"), '{"profile": {"info_')
         write(os.path.join(config, "corrupt", "Default", "Preferences"), {})
+        # LevelDB stores with one good file and one that is not LevelDB.
+        ldb = os.path.join(config, "ldb", "Default")
+        user_data_dir(os.path.join(config, "ldb"), {"Default": ({}, extension())})
+        storage(ldb, accountUuid=UUID_A, tokenScope="x")
+        idb = os.path.join(ldb, "IndexedDB", "https_claude.ai_0.indexeddb.leveldb")
+        for store in (
+            os.path.join(ldb, "Local Extension Settings", cp.EXTENSION_ID),
+            idb,
+        ):
+            write(os.path.join(store, "000009.ldb"), b"not a table at all" * 10)
         fine = {}
         for label, claude_json in (
             ("oauthAccount is a string", {"oauthAccount": "x"}),
@@ -257,6 +267,10 @@ def test_hostile():
             )[:2]
             for e in report["errors"]
         )
+        bad_idb = (
+            "~/.config/ldb/Default/IndexedDB/"
+            "https_claude.ai_0.indexeddb.leveldb/000009.ldb"
+        )
         scan_out = run("--scan", os.path.join(home, "nope"))
         as_json = run("--json")
         typed = dirs["~/.config/typed"]["Default"]
@@ -280,12 +294,34 @@ def test_hostile():
             errors,
             [
                 ["-", ".claude.json"],
+                ["-", bad_idb],
                 ["~/.config/corrupt", "Local State"],
+                ["~/.config/ldb", "Default/Local Extension Settings/000009.ldb"],
                 ["~/.config/mixed", "'../typed/Default'"],
                 ["~/.config/mixed", "Default/Secure Preferences"],
                 ["~/.config/mixed", "Evil\x1b[31m\nFAKE LINE"],
                 ["~/.config/mixed", "Profile 1/Preferences"],
                 ["~/.config/mixed", "Profile 2"],
+            ],
+        )
+        check(
+            "hostile: a store with an unreadable file still gives what the others hold",
+            dirs["~/.config/ldb"]["Default"]["claude_extension"]["account_uuid"],
+            UUID_A,
+        )
+        check(
+            "hostile: an unreadable LevelDB file is noted under the table too",
+            sorted(
+                n.replace(home, "~").split(": ")[:2]
+                for n in table.split("\n\n", 1)[1].splitlines()
+                if "000009.ldb" in n
+            ),
+            [
+                [
+                    "Could not read ~/.config/ldb",
+                    "Default/Local Extension Settings/000009.ldb",
+                ],
+                ["Could not read " + bad_idb, "ValueError"],
             ],
         )
         check(
@@ -394,12 +430,34 @@ def test_hostile():
         os.path.join(tmp, "000004.ldb"),
         table_file({b"a": (5, b"v")}, compress=False, repeat=3),
     )
-    with contextlib.redirect_stderr(io.StringIO()) as err:
-        got = cp.leveldb_dict(tmp)
+    problems = []
+    got = cp.leveldb_dict(tmp, problems)
     check(
         "leveldb: a table listing one block again and again is read once, then refused",
-        (got, "listed twice" in err.getvalue()),
-        ({b"a": b"v"}, True),
+        (got, [p.split(": ")[0] for p in problems], "listed twice" in problems[0]),
+        ({b"a": b"v"}, [os.path.basename(tmp) + "/000004.ldb"], True),
+    )
+    # A file that is listed and cannot be opened (root opens anything).
+    locked = os.path.join(tmp, "000010.ldb")
+    write(locked, b"x")
+    os.chmod(locked, 0)
+    problems = []
+    try:
+        cp.leveldb_dict(tmp, problems, "db")
+    finally:
+        os.remove(locked)
+    check(
+        "leveldb: a file that cannot be opened is a problem naming it, without its path",
+        [p for p in problems if "000010" in p] if os.geteuid() else "skipped as root",
+        ["db/000010.ldb: PermissionError: Permission denied"]
+        if os.geteuid()
+        else "skipped as root",
+    )
+    problems = []
+    check(
+        "leveldb: a directory that cannot be listed is a problem, not an exception",
+        (cp.leveldb_dict(os.path.join(tmp, "nope"), problems, "store"), problems),
+        ({}, ["store: FileNotFoundError: No such file or directory"]),
     )
 
     # A V8 string is preceded by its length. For some lengths that byte is
@@ -543,8 +601,8 @@ def test_leveldb():
     write(os.path.join(tmp, "LOCK"), b"")
     check(
         "leveldb: newest value wins, deletions drop the key",
-        cp.leveldb_dict(tmp),
-        {b"a": b"new"},
+        (cp.leveldb_dict(tmp, problems := []), problems),
+        ({b"a": b"new"}, []),
     )
     for compress in (False, True):
         tmp = tempfile.mkdtemp(dir=TMP)
@@ -561,11 +619,12 @@ def test_leveldb():
         )
         write(os.path.join(tmp, "000009.ldb"), b"not a table at all" * 10)
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            got = cp.leveldb_dict(tmp)
+            got = cp.leveldb_dict(tmp, problems := [], "db")
         check(
-            f"leveldb: table ({'snappy' if compress else 'uncompressed'}) beats older log, bad file only warns",
-            (got, "000009.ldb" in err.getvalue()),
-            ({b"a": b"table", b"big": big}, True),
+            f"leveldb: table ({'snappy' if compress else 'uncompressed'}) beats older log, "
+            "a bad file is a problem and nothing is printed",
+            (got, [p.split(": ")[0] for p in problems], err.getvalue()),
+            ({b"a": b"table", b"big": big}, ["db/000009.ldb"], ""),
         )
 
 
@@ -1207,12 +1266,29 @@ def test_password_store():
             ([0], 1),
         )
         check(
+            "password store: only the database with a -wal file is listed as unread",
+            {name: s["wal_unread"] for name, s in stores.items() if s["wal_unread"]},
+            {"wal": ["Default/Cookies"]},
+        )
+        check(
+            "password store: an unread -wal file is noted under the table and the Markdown",
+            [
+                [
+                    line.split(": ", 1)[1].split(" database(s)")[0]
+                    for line in text.split("\n\n", 1)[-1].splitlines()
+                    if line.startswith("Password store of ") and "-wal" in line
+                ]
+                for text in (table, markdown)
+            ],
+            [["1"], ["1"]],
+        )
+        check(
             "password store: disagreements are noted under the table and the Markdown",
             [
                 sorted(
                     line.split(":")[0].replace(config + os.sep, "")
                     for line in text.split("\n\n", 1)[-1].splitlines()
-                    if line.startswith("Password store of ")
+                    if line.startswith("Password store of ") and "-wal" not in line
                 )
                 for text in (table, markdown)
             ],
@@ -1266,7 +1342,29 @@ def test_password_store_hostile():
             "utf-8", "surrogateescape"
         )
         cookies(os.path.join(latin, "Default", "Cookies"), b"v11")
-        for name in ("nocolumn", "slow"):
+        # A table a running browser has created but not yet checkpointed: the
+        # main file does not have it, and the reason is worth saying.
+        fresh = os.path.join(config, "fresh", "Default", "Cookies")
+        os.makedirs(os.path.dirname(fresh))
+        writer = sqlite3.connect(fresh)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE cookies (encrypted_value BLOB)")
+        writer.execute("INSERT INTO cookies VALUES (?)", (b"v11" + CIPHERTEXT,))
+        writer.commit()
+        # And one whose main file is still empty, every page being in the -wal.
+        empty = os.path.join(config, "fresh", "Default", "Login Data")
+        write(empty, b"")
+        write(empty + "-wal", b"\0" * 32)  # stands in for a first transaction
+        # Beside a database that is all there: an empty -wal (SQLite leaves
+        # one after a truncating checkpoint) and a directory of that name.
+        # Neither holds anything unread.
+        tokens = os.path.join(config, "fresh", "Default", "Web Data")
+        secrets_db(tokens, "token_service", "encrypted_token", [b"v11" + CIPHERTEXT])
+        write(tokens + "-wal", b"")
+        account = os.path.join(config, "fresh", "Default", "Login Data For Account")
+        secrets_db(account, "logins", "password_value", [b"v11" + CIPHERTEXT])
+        os.makedirs(account + "-wal")
+        for name in ("nocolumn", "slow", "fresh"):
             write(os.path.join(config, name, "Local State"), {"os_crypt": {}})
             write(os.path.join(config, name, "Default", "Preferences"), {})
         write(os.path.join(latin, "Local State"), {"os_crypt": {}})
@@ -1277,6 +1375,33 @@ def test_password_store_hostile():
             table = run()
         finally:
             cp.QUERY_SECONDS = seconds
+            sizes = (os.path.getsize(fresh), os.path.getsize(empty))
+            writer.close()
+        (fresh_store,) = [
+            d["password_store"]
+            for d in report["user_data_dirs"]
+            if os.path.basename(d["user_data_dir"]) == "fresh"
+        ]
+        check(
+            "password store: a table still only in a -wal file is unreadable, and says why",
+            (
+                sizes[0] > 0,
+                sizes[1],
+                fresh_store["on_disk"],
+                fresh_store["wal_unread"],
+                [
+                    (u["file"], "no such table" in u["error"], "-wal" in u["error"])
+                    for u in fresh_store["unreadable"]
+                ],
+            ),
+            (
+                True,
+                0,
+                "keyring",
+                ["Default/Cookies", "Default/Login Data"],
+                [("Default/Cookies", True, True)],
+            ),
+        )
         check(
             "password store: a lost column, an endless view and a non-UTF-8 path",
             {
@@ -1290,6 +1415,7 @@ def test_password_store_hostile():
                     [p["dir"] for p in d["profiles"]],
                 )
                 for d in report["user_data_dirs"]
+                if os.path.basename(d["user_data_dir"]) != "fresh"
             },
             {
                 b"nocolumn": (None, 0, ["OperationalError"], ["Default"]),
@@ -1304,7 +1430,7 @@ def test_password_store_hostile():
                 for n in table.splitlines()
                 if n.startswith("Could not read")
             ),
-            ["Default/Cookies", "Default/Cookies"],
+            ["Default/Cookies", "Default/Cookies", "Default/Cookies"],
         )
 
 
@@ -1324,8 +1450,7 @@ def test_singleton_lock():
         write(os.path.join(proc, pid, "environ"), f"HOME={home}\0")
         write(os.path.join(proc, pid, "status"), f"Name:\tx\n{status}")
 
-    def browser(pid, name, status=""):
-        exe = "/opt/google/chrome/chrome"
+    def browser(pid, name, status="", exe="/opt/google/chrome/chrome"):
         udd = os.path.join(chrome, name)
         process(pid, exe, f"{exe}\0--user-data-dir={udd}\0", status)
 
@@ -1350,6 +1475,11 @@ def test_singleton_lock():
     browser("100", "live")
     browser("200", "mismatch")
     browser("300", "nolock")
+    # The headless shell takes no lock: for it, none is normal.
+    directory("shell")
+    browser("350", "shell", exe="/opt/cft/chrome-headless-shell")
+    directory("shell2")  # the same binary as a Chromium build names it
+    browser("360", "shell2", exe="/opt/chromium/headless_shell")
     process("400", "/usr/bin/python3", "python3\0")
     # A browser in its own pid namespace names its inner pid in the lock.
     browser("500", "sandboxed", "NSpid:\t500\t2\n")
@@ -1544,7 +1674,7 @@ def test_singleton_lock():
     check(
         "lock: every lock is still there, unchanged, after all three outputs",
         (snapshot() == before, len(before), len(states)),
-        (True, 19, 21),
+        (True, 19, 23),
     )
     check(
         "lock: json has a singleton_lock per user-data-dir",
@@ -1560,6 +1690,8 @@ def test_singleton_lock():
                 "reused": "stale",
                 "otherhost": "other_host",
                 "nolock": "missing",
+                "shell": "none",
+                "shell2": "none",
                 "mismatch": "mismatch",
                 "sandboxed": "live",
                 "held": "held",
@@ -1588,6 +1720,7 @@ def test_singleton_lock():
         "reused": "no, STALE LOCK",
         "otherhost": "no, lock: other host",
         "nolock": "pid 300, NO LOCK",
+        "shell": "pid 350",
         "mismatch": "pid 200, LOCK MISMATCH",
         "child": "pid 800, LOCK MISMATCH",
         "held": "no, lock held",

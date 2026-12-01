@@ -93,6 +93,10 @@ Where each fact comes from:
                without losing logins. A running browser's --password-store=
                flag is added when it differs ("BUT flag ..." when it asks for
                another store than the data is in). Only counts are reported.
+               A non-empty -wal file beside a database (a browser has it
+               open in WAL mode, or left it behind in a crash) may hold newer
+               values and is not read; such databases are listed in
+               "wal_unread" and noted under the table.
 
 JSON shape:
   {"user_data_dirs": [{"user_data_dir": str,
@@ -105,6 +109,7 @@ JSON shape:
                            "values": {"basic": int, "keyring": int,
                                       "portal": int, "other": int},
                            "unreadable": [{"file": str, "error": str}],
+                           "wal_unread": [str],      files with a -wal beside
                            "disagreement": null | str},
                        "singleton_lock": {"state", "target", "hostname", "pid",
                                           "pid_alive", "detail"},
@@ -123,8 +128,9 @@ email addresses identify you: read it through before pasting it anywhere.
 A file or profile that could not be made sense of is listed in "errors" (and
 noted under the tables) instead of stopping the report; the rest of its
 directory is still reported. "user_data_dir" is null for ~/.claude.json, the
-email lookup and a --scan directory that is not there. A LevelDB file that
-could not be read is the exception: it is warned about on stderr only.
+email lookup (claude.ai site data that could not be read included) and a
+--scan directory that is not there. What is reported next to such an error
+comes from the files that could be read, so it may be out of date.
 
 Profiles listed in Local State whose directory is gone have "exists": false;
 the tables leave them out and say how many were skipped.
@@ -132,7 +138,7 @@ the tables leave them out and say how many were skipped.
 and "hostname" and "pid" its two halves (null when there is no link, or it does
 not parse); "pid_alive" is whether that pid exists here (null when not judged);
 "detail" is a sentence for a person, null when all is normal. "state" is one of
-  "none"        no lock and no browser
+  "none"        no lock, and no browser or a headless shell (it takes none)
   "live"        names this host and the browser running on the directory
   "held"        names this host and a running process that has files open in
                 the directory, but was not recognised as its browser
@@ -163,13 +169,13 @@ from collections import Counter
 
 EXTENSION_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"  # Claude in Chrome (Web Store)
 
-BROWSER_EXES = {
-    "chrome",
-    "chromium",
-    "chromium-browser",
-    "chrome-headless-shell",
-    "headless_shell",
-}
+# The old headless mode as its own binary. It takes no SingletonLock (seen
+# with Chrome for Testing's chrome-headless-shell 1248: a fresh directory gets
+# Default/ and DevToolsActivePort only). `chrome --headless=new` of a current
+# Chrome is the full browser and does take one; older Chrome's headless mode
+# inside the chrome binary was not looked at.
+HEADLESS_SHELL_EXES = {"chrome-headless-shell", "headless_shell"}
+BROWSER_EXES = {"chrome", "chromium", "chromium-browser"} | HEADLESS_SHELL_EXES
 # Where a browser keeps its profiles when started without --user-data-dir:
 # (executable path prefix, directory relative to $XDG_CONFIG_HOME or to ~).
 DEFAULT_DIRS = [
@@ -321,12 +327,19 @@ def read_log(data):
             yield sequence + i, entry_kind, key, value
 
 
-def leveldb_entries(directory):
-    """Every record in a LevelDB directory, newest and oldest alike. Tolerates a file changing underfoot."""
+def leveldb_entries(directory, problems, label=None):
+    """Every record in a LevelDB directory, newest and oldest alike.
+
+    Tolerates a file changing underfoot. A file (or the directory) that could
+    not be read gets a line in `problems`, naming it under `label` (default:
+    the directory's own name), and the other files are still read: what the
+    caller concludes from them may then be out of date, and it can say so.
+    """
+    label = label or os.path.basename(directory)
     try:
         names = sorted(os.listdir(directory))
     except OSError as e:
-        print(f"warning: {directory}: {type(e).__name__}: {e}", file=sys.stderr)
+        problems.append(f"{label}: {type(e).__name__}: {e.strerror or e}")
         return
     for name in names:
         reader = (
@@ -344,22 +357,31 @@ def leveldb_entries(directory):
                 raise ValueError("too large to be a LevelDB file; skipped")
             with open(path, "rb") as f:
                 yield from reader(f.read())
-        except (OSError, ValueError, IndexError, struct.error) as e:
-            print(
-                f"warning: {directory}/{name}: {type(e).__name__}: {e}", file=sys.stderr
-            )
+        except FileNotFoundError:
+            continue  # compacted away since the directory was listed
+        except OSError as e:
+            problems.append(f"{label}/{name}: {type(e).__name__}: {e.strerror or e}")
+        except (ValueError, IndexError, struct.error) as e:
+            problems.append(f"{label}/{name}: {type(e).__name__}: {e}")
 
 
-def leveldb_dict(directory):
+def leveldb_dict(directory, problems, label=None):
     """The database's current contents: the newest live value of each key."""
     newest = {}
-    for sequence, kind, key, value in leveldb_entries(directory):
+    for sequence, kind, key, value in leveldb_entries(directory, problems, label):
         if key not in newest or newest[key][0] < sequence:
             newest[key] = (sequence, kind, value)
     return {k: v for k, (_, kind, v) in newest.items() if kind == 1}
 
 
 # --- finding browsers and profiles -------------------------------------------
+
+
+def tilde(path):
+    """`path` with the home directory written as ~, for a message."""
+    if path == home() or path.startswith(home() + os.sep):
+        return "~" + path[len(home()) :]
+    return path
 
 
 def load_json(path, problems=None):
@@ -756,27 +778,43 @@ def password_store(udd, profile_dirs, browser):
     values        how many values name each store, plus "other" (untagged)
     unreadable    [{"file", "error"}] for each database that could not be
                   read; describe() also lists these in the report's "errors"
+    wal_unread    the databases that had a non-empty -wal file beside them.
+                  A browser that has a database open in WAL mode keeps its
+                  newest writes there, and a crash leaves one behind. It is
+                  never read (see value_tags()), so the counts may miss
+                  values; whether they do cannot be told without reading it
     disagreement  None, or why this directory needs a look: mixed data, or
                   data from another store than the flag asks for
     """
-    values, unreadable = Counter(), []
+    values, unreadable, wal_unread = Counter(), [], []
     for dirname in profile_dirs:
         for rel, table, column in ENCRYPTED_COLUMNS:
             path = os.path.join(udd, dirname, rel)
+            wal = False
             try:
-                if not os.path.getsize(path):
+                size = os.path.getsize(path)
+                try:
+                    wal_stat = os.stat(path + "-wal")
+                    wal = stat.S_ISREG(wal_stat.st_mode) and wal_stat.st_size > 0
+                except OSError:
+                    pass  # no such file: the usual case
+                if wal:
+                    wal_unread.append(os.path.join(dirname, rel))
+                if not size:
                     continue  # created but never written to
                 values += value_tags(path, table, column)
             except FileNotFoundError:
                 continue
             except Exception as e:  # noqa: BLE001
                 # Whatever the file turned out to be, it costs only itself.
-                unreadable.append(
-                    {
-                        "file": os.path.join(dirname, rel),
-                        "error": f"{type(e).__name__}: {e}",
-                    }
-                )
+                error = f"{type(e).__name__}: {e}"
+                if wal:
+                    # Typically "no such table": it is in the -wal file so far.
+                    error += (
+                        " (there is a non-empty -wal file beside it, which is"
+                        " not read: a browser's newest writes are only there)"
+                    )
+                unreadable.append({"file": os.path.join(dirname, rel), "error": error})
     stores = sorted(s for s in set(STORE_BY_TAG.values()) if values[s])
     on_disk = None if not stores else stores[0] if len(stores) == 1 else "mixed"
     flag = browser.get("password_store") if browser else None
@@ -798,6 +836,7 @@ def password_store(udd, profile_dirs, browser):
             s: values[s] for s in [*sorted(set(STORE_BY_TAG.values())), "other"]
         },
         "unreadable": unreadable,
+        "wal_unread": wal_unread,
         "disagreement": disagreement,
     }
 
@@ -820,11 +859,20 @@ def password_store_cell(store):
 
 def password_store_notes(report):
     """A line under the tables for each directory whose password store needs a look."""
-    return [
-        f"Password store of {d['user_data_dir']}: {d['password_store']['disagreement']}."
-        for d in report["user_data_dirs"]
-        if d["password_store"]["disagreement"]
-    ]
+    notes = []
+    for d in report["user_data_dirs"]:
+        store = d["password_store"]
+        if store["disagreement"]:
+            notes.append(
+                f"Password store of {d['user_data_dir']}: {store['disagreement']}."
+            )
+        if store["wal_unread"]:
+            notes.append(
+                f"Password store of {d['user_data_dir']}: {len(store['wal_unread'])}"
+                " database(s) have a non-empty -wal file beside them, which is not"
+                " read: the newest values may be missing from the counts (see --json)."
+            )
+    return notes
 
 
 def describe_profile(udd, dirname, info, problem):
@@ -895,7 +943,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
     """What `udd`/SingletonLock says, judged against `browser`, the entry
     running_browsers() has for this directory (None: no browser found on it).
 
-    state      "none"        no lock and no browser
+    state      "none"        no lock, and no browser on the directory or
+                             only a headless shell, which takes none
                "live"        names this host and the browser on the directory
                "held"        names this host and a running process that was
                              not recognised as the directory's browser, and
@@ -912,7 +961,8 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
                "other_host"  names another hostname, so its pid means nothing
                              here: a shared or copied home directory, or a
                              browser in a container with its own hostname
-               "missing"     a browser is running on the directory, no lock
+               "missing"     a browser that takes a lock is running on the
+                             directory, and there is none
                "mismatch"    a browser is running on the directory, and the
                              lock names this host but some other pid (the
                              detail says what that pid is doing)
@@ -936,7 +986,7 @@ def singleton_lock(udd, browser, proc_root="/proc", hostname=None):
             return result("malformed", "it is not a symbolic link")
         target = os.readlink(path)
     except FileNotFoundError:
-        if browser:
+        if browser and os.path.basename(browser["exe"]) not in HEADLESS_SHELL_EXES:
             return result(
                 "missing", f"browser pid {browser['pid']} is running without one"
             )
@@ -1106,7 +1156,7 @@ def extension_state(profile_path, prefs, problems):
         except (KeyError, ValueError):
             return None
 
-    storage = leveldb_dict(store)
+    storage = leveldb_dict(store, problems, "Local Extension Settings")
     failure = value(b"lastAuthFailureReason")
     uuid, org = value(b"accountUuid"), value(b"tokenOrg")
     out.update(
@@ -1153,7 +1203,7 @@ def emails_for(uuids, profile_paths, problems):
         )
         if not os.path.isdir(idb):
             continue
-        for _, _, _, blob in leveldb_entries(idb):
+        for _, _, _, blob in leveldb_entries(idb, problems, tilde(idb)):
             for data in (
                 (blob, blob.replace(b"\0", b"")) if b"@\0" in blob else (blob,)
             ):  # UTF-16 strings too
