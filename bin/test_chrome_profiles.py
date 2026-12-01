@@ -228,6 +228,16 @@ def test_hostile():
         )
         write(os.path.join(config, "corrupt", "Local State"), '{"profile": {"info_')
         write(os.path.join(config, "corrupt", "Default", "Preferences"), {})
+        # LevelDB stores with one good file and one that is not LevelDB.
+        ldb = os.path.join(config, "ldb", "Default")
+        user_data_dir(os.path.join(config, "ldb"), {"Default": ({}, extension())})
+        storage(ldb, accountUuid=UUID_A, tokenScope="x")
+        idb = os.path.join(ldb, "IndexedDB", "https_claude.ai_0.indexeddb.leveldb")
+        for store in (
+            os.path.join(ldb, "Local Extension Settings", cp.EXTENSION_ID),
+            idb,
+        ):
+            write(os.path.join(store, "000009.ldb"), b"not a table at all" * 10)
         fine = {}
         for label, claude_json in (
             ("oauthAccount is a string", {"oauthAccount": "x"}),
@@ -257,6 +267,10 @@ def test_hostile():
             )[:2]
             for e in report["errors"]
         )
+        bad_idb = (
+            "~/.config/ldb/Default/IndexedDB/"
+            "https_claude.ai_0.indexeddb.leveldb/000009.ldb"
+        )
         scan_out = run("--scan", os.path.join(home, "nope"))
         as_json = run("--json")
         typed = dirs["~/.config/typed"]["Default"]
@@ -280,12 +294,34 @@ def test_hostile():
             errors,
             [
                 ["-", ".claude.json"],
+                ["-", bad_idb],
                 ["~/.config/corrupt", "Local State"],
+                ["~/.config/ldb", "Default/Local Extension Settings/000009.ldb"],
                 ["~/.config/mixed", "'../typed/Default'"],
                 ["~/.config/mixed", "Default/Secure Preferences"],
                 ["~/.config/mixed", "Evil\x1b[31m\nFAKE LINE"],
                 ["~/.config/mixed", "Profile 1/Preferences"],
                 ["~/.config/mixed", "Profile 2"],
+            ],
+        )
+        check(
+            "hostile: a store with an unreadable file still gives what the others hold",
+            dirs["~/.config/ldb"]["Default"]["claude_extension"]["account_uuid"],
+            UUID_A,
+        )
+        check(
+            "hostile: an unreadable LevelDB file is noted under the table too",
+            sorted(
+                n.replace(home, "~").split(": ")[:2]
+                for n in table.split("\n\n", 1)[1].splitlines()
+                if "000009.ldb" in n
+            ),
+            [
+                [
+                    "Could not read ~/.config/ldb",
+                    "Default/Local Extension Settings/000009.ldb",
+                ],
+                ["Could not read " + bad_idb, "ValueError"],
             ],
         )
         check(
@@ -394,12 +430,18 @@ def test_hostile():
         os.path.join(tmp, "000004.ldb"),
         table_file({b"a": (5, b"v")}, compress=False, repeat=3),
     )
-    with contextlib.redirect_stderr(io.StringIO()) as err:
-        got = cp.leveldb_dict(tmp)
+    problems = []
+    got = cp.leveldb_dict(tmp, problems)
     check(
         "leveldb: a table listing one block again and again is read once, then refused",
-        (got, "listed twice" in err.getvalue()),
-        ({b"a": b"v"}, True),
+        (got, [p.split(": ")[0] for p in problems], "listed twice" in problems[0]),
+        ({b"a": b"v"}, [os.path.basename(tmp) + "/000004.ldb"], True),
+    )
+    problems = []
+    check(
+        "leveldb: a directory that cannot be listed is a problem, not an exception",
+        (cp.leveldb_dict(os.path.join(tmp, "nope"), problems, "store"), problems),
+        ({}, ["store: FileNotFoundError: No such file or directory"]),
     )
 
     # A V8 string is preceded by its length. For some lengths that byte is
@@ -543,8 +585,8 @@ def test_leveldb():
     write(os.path.join(tmp, "LOCK"), b"")
     check(
         "leveldb: newest value wins, deletions drop the key",
-        cp.leveldb_dict(tmp),
-        {b"a": b"new"},
+        (cp.leveldb_dict(tmp, problems := []), problems),
+        ({b"a": b"new"}, []),
     )
     for compress in (False, True):
         tmp = tempfile.mkdtemp(dir=TMP)
@@ -561,11 +603,12 @@ def test_leveldb():
         )
         write(os.path.join(tmp, "000009.ldb"), b"not a table at all" * 10)
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            got = cp.leveldb_dict(tmp)
+            got = cp.leveldb_dict(tmp, problems := [], "db")
         check(
-            f"leveldb: table ({'snappy' if compress else 'uncompressed'}) beats older log, bad file only warns",
-            (got, "000009.ldb" in err.getvalue()),
-            ({b"a": b"table", b"big": big}, True),
+            f"leveldb: table ({'snappy' if compress else 'uncompressed'}) beats older log, "
+            "a bad file is a problem and nothing is printed",
+            (got, [p.split(": ")[0] for p in problems], err.getvalue()),
+            ({b"a": b"table", b"big": big}, ["db/000009.ldb"], ""),
         )
 
 

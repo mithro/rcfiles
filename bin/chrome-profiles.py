@@ -122,8 +122,9 @@ email addresses identify you: read it through before pasting it anywhere.
 A file or profile that could not be made sense of is listed in "errors" (and
 noted under the tables) instead of stopping the report; the rest of its
 directory is still reported. "user_data_dir" is null for ~/.claude.json, the
-email lookup and a --scan directory that is not there. A LevelDB file that
-could not be read is the exception: it is warned about on stderr only.
+email lookup (claude.ai site data that could not be read included) and a
+--scan directory that is not there. What is reported next to such an error
+comes from the files that could be read, so it may be out of date.
 
 Profiles listed in Local State whose directory is gone have "exists": false;
 the tables leave them out and say how many were skipped.
@@ -320,12 +321,19 @@ def read_log(data):
             yield sequence + i, entry_kind, key, value
 
 
-def leveldb_entries(directory):
-    """Every record in a LevelDB directory, newest and oldest alike. Tolerates a file changing underfoot."""
+def leveldb_entries(directory, problems, label=None):
+    """Every record in a LevelDB directory, newest and oldest alike.
+
+    Tolerates a file changing underfoot. A file (or the directory) that could
+    not be read gets a line in `problems`, naming it under `label` (default:
+    the directory's own name), and the other files are still read: what the
+    caller concludes from them may then be out of date, and it can say so.
+    """
+    label = label or os.path.basename(directory)
     try:
         names = sorted(os.listdir(directory))
     except OSError as e:
-        print(f"warning: {directory}: {type(e).__name__}: {e}", file=sys.stderr)
+        problems.append(f"{label}: {type(e).__name__}: {e.strerror or e}")
         return
     for name in names:
         reader = (
@@ -343,22 +351,29 @@ def leveldb_entries(directory):
                 raise ValueError("too large to be a LevelDB file; skipped")
             with open(path, "rb") as f:
                 yield from reader(f.read())
-        except (OSError, ValueError, IndexError, struct.error) as e:
-            print(
-                f"warning: {directory}/{name}: {type(e).__name__}: {e}", file=sys.stderr
-            )
+        except OSError as e:
+            problems.append(f"{label}/{name}: {type(e).__name__}: {e.strerror or e}")
+        except (ValueError, IndexError, struct.error) as e:
+            problems.append(f"{label}/{name}: {type(e).__name__}: {e}")
 
 
-def leveldb_dict(directory):
+def leveldb_dict(directory, problems, label=None):
     """The database's current contents: the newest live value of each key."""
     newest = {}
-    for sequence, kind, key, value in leveldb_entries(directory):
+    for sequence, kind, key, value in leveldb_entries(directory, problems, label):
         if key not in newest or newest[key][0] < sequence:
             newest[key] = (sequence, kind, value)
     return {k: v for k, (_, kind, v) in newest.items() if kind == 1}
 
 
 # --- finding browsers and profiles -------------------------------------------
+
+
+def tilde(path):
+    """`path` with the home directory written as ~, for a message."""
+    if path == home() or path.startswith(home() + os.sep):
+        return "~" + path[len(home()) :]
+    return path
 
 
 def load_json(path, problems=None):
@@ -1086,7 +1101,7 @@ def extension_state(profile_path, prefs, problems):
         except (KeyError, ValueError):
             return None
 
-    storage = leveldb_dict(store)
+    storage = leveldb_dict(store, problems, "Local Extension Settings")
     failure = value(b"lastAuthFailureReason")
     uuid, org = value(b"accountUuid"), value(b"tokenOrg")
     out.update(
@@ -1133,7 +1148,7 @@ def emails_for(uuids, profile_paths, problems):
         )
         if not os.path.isdir(idb):
             continue
-        for _, _, _, blob in leveldb_entries(idb):
+        for _, _, _, blob in leveldb_entries(idb, problems, tilde(idb)):
             for data in (
                 (blob, blob.replace(b"\0", b"")) if b"@\0" in blob else (blob,)
             ):  # UTF-16 strings too
