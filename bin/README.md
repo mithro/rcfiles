@@ -33,6 +33,7 @@ This directory contains utility scripts that are symlinked to `~/bin/` during se
 - **`eog`** - Eye of GNOME image viewer wrapper
 - **`fastcomplete`** - Fast bash completion helper
 - **`out`** - Output helper utility
+- **`login-terminals.py`** - Open the login kitty terminals: one attached to the local tmux, then (after loading `new_misc_key` into the ssh-agent if it is missing) one `ssh -A HOST` reconnect loop per host argument. Run from `~/.config/autostart/login-terminals.desktop`, which holds the host list; `--dry-run` prints the kitty commands
 
 ### Specialized Tools
 
