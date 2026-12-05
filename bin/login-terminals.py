@@ -11,6 +11,9 @@
 Usage:
     login-terminals.py [--dry-run] [--key PATH] HOST [HOST ...]
 
+A terminal that is already running (from an earlier run of this script) is
+not opened again, so re-running this only fills in the missing ones.
+
 Run from an XDG autostart entry (~/.config/autostart/login-terminals.desktop),
 which is also where the host list lives.
 
@@ -77,6 +80,39 @@ def self_command(*args):
     return [os.path.abspath(__file__)] + list(args)
 
 
+def already_running(*args):
+    """True if one of this user's processes is this script run with ARGS.
+
+    Every terminal's child is this script in one of its hidden modes
+    (--tmux, --load-key, --ssh-loop HOST) and stays alive for as long as the
+    terminal does, so its command line identifies the terminal exactly --
+    unlike a bare `ssh HOST` or `tmux attach`, which the user may have started
+    by hand for another purpose.
+    """
+    name = os.path.basename(__file__)
+    want = list(args)
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = os.fsdecode(f.read()).split("\0")[:-1]
+        except OSError:
+            continue  # the process exited while we were looking
+        for i, arg in enumerate(argv[:2]):  # [script] or [python, script]
+            if os.path.basename(arg) == name and argv[i + 1:] == want:
+                return True
+    return False
+
+
+def cmd_tmux():
+    """Runs inside the tmux kitty. Not an exec: this process staying alive
+    is what already_running() looks for."""
+    return subprocess.run(TMUX_ATTACH).returncode
+
+
 def cmd_load_key(key):
     """Runs inside the key-loading kitty: retry ssh-add until KEY is loaded."""
     while not key_loaded(key):
@@ -106,7 +142,13 @@ def cmd_ssh_loop(host):
         return 130
 
 
-def spawn(argv, dry_run, wait=False):
+def spawn(title, mode_args, dry_run, wait=False):
+    """Open a kitty titled TITLE running this script with MODE_ARGS, unless
+    such a terminal is already running."""
+    if already_running(*mode_args):
+        print(f"already running, not reopening: {title}", flush=True)
+        return 0
+    argv = kitty(title, self_command(*mode_args))
     print("+", " ".join(argv), flush=True)
     if dry_run:
         return 0
@@ -123,6 +165,7 @@ def main():
                         help="private key that must be in the agent (%(default)s)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the kitty commands instead of running them")
+    parser.add_argument("--tmux", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--load-key", action="store_true",
                         help=argparse.SUPPRESS)
     parser.add_argument("--ssh-loop", metavar="HOST", help=argparse.SUPPRESS)
@@ -133,12 +176,14 @@ def main():
     if os.path.exists(FRONT_SOCK):
         os.environ["SSH_AUTH_SOCK"] = FRONT_SOCK
 
+    if args.tmux:
+        return cmd_tmux()
     if args.load_key:
         return cmd_load_key(args.key)
     if args.ssh_loop:
         return cmd_ssh_loop(args.ssh_loop)
 
-    spawn(kitty("tmux", TMUX_ATTACH), args.dry_run)
+    spawn("tmux", ["--tmux"], args.dry_run)
 
     if not args.hosts:
         return 0
@@ -146,9 +191,8 @@ def main():
     if key_loaded(args.key):
         print(f"{args.key} already in the ssh-agent")
     else:
-        spawn(kitty("ssh-add " + os.path.basename(args.key),
-                    self_command("--key", args.key, "--load-key")),
-              args.dry_run, wait=True)
+        spawn("ssh-add " + os.path.basename(args.key),
+              ["--key", args.key, "--load-key"], args.dry_run, wait=True)
         if not args.dry_run and not key_loaded(args.key):
             sys.stderr.write(
                 f"{args.key} still not in the ssh-agent; "
@@ -156,7 +200,7 @@ def main():
             return 1
 
     for host in args.hosts:
-        spawn(kitty(host, self_command("--ssh-loop", host)), args.dry_run)
+        spawn(host, ["--ssh-loop", host], args.dry_run)
     return 0
 
 
