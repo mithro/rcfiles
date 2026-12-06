@@ -575,13 +575,16 @@ function claude {
 		git clone git@github.com:mithro/dot-claude.git "$DOT_CLAUDE_DIR"
 	fi
 
-	# Create ~/.claude symlink if it doesn't exist
-	if [ ! -e ~/.claude ]; then
-		echo "Creating ~/.claude symlink to $DOT_CLAUDE_DIR"
-		ln -s "$DOT_CLAUDE_DIR" ~/.claude
-	elif [ ! -L ~/.claude ]; then
-		echo "Warning: ~/.claude exists but is not a symlink"
-		echo "Please manually fix this before continuing."
+	# ~/.claude is a real directory that Claude Code fills with its own
+	# state. dot-claude's install.py links the few configuration files into
+	# it (settings.json, CLAUDE.md, the status line script) and never
+	# overwrites one that differs. Where ~/.claude is still the old symlink
+	# to the whole checkout it migrates, but refuses while claude is running;
+	# then exit every session and run it again from a plain shell.
+	if [ -x "$DOT_CLAUDE_DIR/install.py" ]; then
+		"$DOT_CLAUDE_DIR/install.py" --apply || echo "Warning: dot-claude install.py did not finish; see its output above" >&2
+	else
+		echo "Warning: $DOT_CLAUDE_DIR/install.py missing; update the dot-claude checkout" >&2
 	fi
 
 	# claude-notify-gnome provides the desktop notification hook referenced

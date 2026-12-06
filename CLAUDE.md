@@ -37,7 +37,7 @@ This script:
 5. Supports hostname-specific configuration overrides using suffixes like `-$HOSTNAME`, `-$DOMAIN`, or `-$BASE_DOMAIN`
 6. Installs required packages (ascii, bpython, curl, git, htop, ipython3, mosh, tmux, zsh, and gitk for desktop systems)
 7. Sets up SSH keys (either from a private git repository or generates local keys)
-8. Clones and links `~/.claude` to `~/github/mithro/dot-claude` repository
+8. Clones `~/github/mithro/dot-claude` and runs its `install.py`, which links the Claude Code configuration into `~/.claude`
 9. Links utilities from `bin/` to `~/bin/`
 
 ## Architecture
@@ -98,7 +98,7 @@ The `linkit()` function in `setup.sh` implements a hostname-aware configuration 
 - Custom statusline, go configuration, and syntastic settings
 
 **Claude Code Configuration:**
-- `~/.claude` is symlinked to `~/github/mithro/dot-claude` repository
+- `~/.claude` is a real directory holding Claude Code's own state; `~/github/mithro/dot-claude/install.py` links `settings.json`, `CLAUDE.md` and the status line script into it (until December 2026 `~/.claude` was a symlink to the whole checkout; `install.py --apply` migrates that)
 - Contains Claude Code settings, hooks, and custom configurations
 - Automatically cloned and symlinked during setup
 
