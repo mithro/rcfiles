@@ -1,0 +1,32 @@
+# Claude Code Remote Control server for the always-on hosts: lets Claude on
+# the web, in the desktop app and on other machines (same claude.ai account)
+# start and drive sessions on this one. The instance name is the name the
+# host is listed under, e.g. claude-remote-control@big-storage.service.
+#
+# It runs in the claude-profile profile `remote` (~/.claude-remote), in
+# ~/claude-remote, an empty directory of its own, so that trusting the
+# workspace pre-approves nothing. setup.sh's claude_remote_control step links
+# this unit; the one-time interactive steps it cannot do are listed there.
+#
+# Claude Code's own binary is started, not claude-profile's `claude`
+# launcher: the launcher needs a terminal to ask which profile, and ignores
+# CLAUDE_CONFIG_DIR.
+[Unit]
+Description=Claude Code Remote Control as %i (profile remote)
+Documentation=https://code.claude.com/docs/en/remote-control
+After=network-online.target
+# Not logged in yet: stay down quietly instead of restarting every 30 s.
+ConditionPathExists=%h/.claude-remote/.credentials.json
+
+[Service]
+Type=simple
+WorkingDirectory=%h/claude-remote
+Environment=CLAUDE_CONFIG_DIR=%h/.claude-remote
+Environment=CLAUDE_PROFILE=remote
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/claude remote-control --name %i
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

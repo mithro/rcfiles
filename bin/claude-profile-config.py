@@ -26,6 +26,11 @@ settings.json no longer switches on.
 
 Each config also links the profile's `rules` to ~/.claude/rules, where a
 host's own instructions live (rules/host.md), so they reach every profile.
+
+A project config (PROJECTS below) is a work-type config plus what one project
+needs that settings.json does not have: plugins from the project's own
+marketplace, and the account its profiles log in to. `claude-profile new
+fpgas-online` picks the config of that name by itself.
 """
 
 import argparse
@@ -100,6 +105,21 @@ SETS = {
     "minimal": set(),
 }
 
+# A project's config: the set of the work-type config named by `base`, then
+# the project's own plugins and marketplaces, and its account.
+PROJECTS = {
+    "fpgas-online": {
+        "base": "code",
+        "account": "claude@mith.ro",
+        "plugins": ["fpgas-online@fpgas-online"],
+        "marketplaces": {
+            "fpgas-online": {
+                "source": {"source": "github", "repo": "fpgas-online/fpgas.online-mcp"}
+            },
+        },
+    },
+}
+
 # Switched on in ~/.claude (the full set, for working on Claude Code itself)
 # and deliberately in none of the configs.
 DEFAULT_ONLY = {
@@ -140,6 +160,18 @@ def build_configs(enabled_plugins):
                 "enabledPlugins": {plugin: plugin in keep for plugin in enabled}
             },
             "links": {"rules": "~/.claude/rules"},
+        }
+    for name, project in PROJECTS.items():
+        base = configs[project["base"]]
+        configs[name] = {
+            "from": "default",
+            "settings": {
+                "enabledPlugins": dict(base["settings"]["enabledPlugins"]),
+                "extraKnownMarketplaces": project["marketplaces"],
+            },
+            "plugins": list(project["plugins"]),
+            "links": dict(base["links"]),
+            "account": project["account"],
         }
     return configs
 

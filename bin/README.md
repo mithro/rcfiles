@@ -19,7 +19,7 @@ This directory contains utility scripts that are symlinked to `~/bin/` during se
 ### Claude Code
 
 - **`claude-cli`** - Run Claude Code's own `claude`, never claude-profile's launcher (for scripts: the launcher ignores `CLAUDE_CONFIG_DIR` and cannot run without a terminal). Tests: `uv run python bin/test_claude_cli.py`
-- **`claude-profile-config.py`** - Write the shared part of claude-profile's `config.json`: the accounts and the work-type configs (`code`, `infra`, `docs`, `minimal`), made from the plugins `~/.claude/settings.json` switches on. Tests: `uv run python bin/test_claude_profile_config.py`
+- **`claude-profile-config.py`** - Write the shared part of claude-profile's `config.json`: the accounts and the work-type configs (`code`, `infra`, `docs`, `minimal`) and project configs (`fpgas-online`), made from the plugins `~/.claude/settings.json` switches on. Tests: `uv run python bin/test_claude_profile_config.py`
 
 ### Development Tools
 
