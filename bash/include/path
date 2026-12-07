@@ -16,4 +16,14 @@ if [ -d "$HOME/bin" ] ; then
     esac
 fi
 
+# claude-profile's `claude` (a symlink made by setup.sh's claude_profile step)
+# must come before Claude Code's own in ~/.local/bin, so the directory always
+# goes first, even when it is already somewhere on PATH.
+if [ -e "$HOME/.local/claude-profile/bin/claude" ] ; then
+    PATH=":$PATH:"
+    PATH="${PATH//:$HOME\/.local\/claude-profile\/bin:/:}"
+    PATH="${PATH#:}"
+    PATH="$HOME/.local/claude-profile/bin:${PATH%:}"
+fi
+
 export PATH

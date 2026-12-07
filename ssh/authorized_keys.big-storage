@@ -3,7 +3,9 @@
 # One passphrase-less key per machine for bin/claude-sessions-backup.py, each
 # pinned by rrsync to that machine's own directory: write-only (-wo), and with
 # rsync's --delete*/--remove* options refused (-no-del), so a leaked key can
-# neither read any backup nor prune one. To add a machine:
+# neither read any backup nor delete from one. It can still overwrite that
+# machine's own files (a mirror has to), so this is not protection against a
+# hostile client: that would need snapshots of /backups. To add a machine:
 #   ssh-keygen -t ed25519 -N "" -f ~/.ssh/keys/claude-sessions-backup
 # then add its .pub here, mkdir -m700 the directory, and re-run setup.sh (or
 # append the line by hand) on big-storage.

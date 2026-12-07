@@ -5,11 +5,14 @@
 set -e
 set -x
 
-# Setup git submodules.
-git submodule sync --recursive
-git submodule update --recursive --init
-git submodule foreach \
+# Setup git submodules. A step like the rest (run first by default) so that
+# naming steps on the command line really runs only those.
+function submodules {
+	git submodule sync --recursive
 	git submodule update --recursive --init
+	git submodule foreach \
+		git submodule update --recursive --init
+}
 
 # Convert git remote origin to SSH if it's using HTTPS
 CURRENT_ORIGIN=$(git remote get-url origin)
@@ -620,6 +623,69 @@ function claude {
 	"$RCFILES/bin/claude-plugins-update.py" || echo "Warning: some Claude plugins did not update"
 }
 
+function claude_profile {
+	# Hosts with Claude Code. claude-profile
+	# (https://github.com/mithro/go-claude-profile) launches Claude Code in a
+	# per-account profile (~/.claude-NAME), inside a resource-limited systemd
+	# scope, with its temp files on disk. This step installs the package, the
+	# per-user units, and makes a plain `claude` run it.
+	if ! "$RCFILES/bin/claude-cli" --where > /dev/null; then
+		echo "claude_profile: Claude Code not installed, skipping" >&2
+		return 0
+	fi
+
+	# Hosts whose apt sources are ansible-managed already carry the repo
+	# (through the apt proxy); a second source beside it fails the
+	# apt_sources role's proxy-bypass assert (same guard as tmux_saver). A
+	# .list from an earlier hand install is left alone too.
+	if ! grep -qs 'go-claude-profile' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; then
+		# Each suite is a separate flat repository. The binaries are static
+		# Go, so trixie is used on every machine (as for claude_teleport).
+		local suite=trixie
+		local base=https://apt-proxy.welland.mithis.com/go-claude-profile
+		if ! curl -fsSL --max-time 6 -o /dev/null "$base/$suite/InRelease"; then
+			base=https://mith.ro/go-claude-profile
+		fi
+		if ! curl -fsSL --max-time 15 -o /dev/null "$base/$suite/InRelease"; then
+			echo "claude_profile: repo unreachable at $base/$suite, skipping" >&2
+			return 0
+		fi
+		echo "Adding go-claude-profile apt repo from $base/$suite ..."
+		sudo install -d -m0755 /etc/apt/keyrings
+		curl -fsSL "$base/go-claude-profile.gpg" \
+			| sudo tee /etc/apt/keyrings/go-claude-profile.gpg > /dev/null
+		sudo chmod 0644 /etc/apt/keyrings/go-claude-profile.gpg
+		printf 'Types: deb\nURIs: %s/%s/\nSuites: ./\nSigned-By: /etc/apt/keyrings/go-claude-profile.gpg\n' "$base" "$suite" \
+			| sudo tee /etc/apt/sources.list.d/go-claude-profile.sources > /dev/null
+	fi
+	# Non-fatal, like tmux_saver: a failed update must not stop the rest.
+	sudo apt-get update || true
+	if ! sudo apt-get -y install claude-profile; then
+		echo "claude_profile: install failed, skipping setup" >&2
+		return 0
+	fi
+
+	# The shared part of config.json: the accounts and the work-type configs
+	# (code, infra, docs, minimal). Keeps what the host and claude-profile
+	# wrote there. The configs link each profile's rules to ~/.claude/rules
+	# (a host's own instructions), which therefore has to exist.
+	mkdir -p ~/.claude/rules
+	"$RCFILES/bin/claude-profile-config.py" --apply ||
+		echo "claude_profile: config.json not updated; see the message above" >&2
+
+	# Per-user files: slice units, the temp directory's cleanup rule. Run
+	# again on every setup, as the README says to after adding a profile.
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" claude-profile setup install ||
+		echo "claude_profile: setup install failed; see claude-profile doctor" >&2
+
+	# Make a plain `claude` run claude-profile: a symlink in a directory of
+	# its own, which bash/include/path puts first on PATH. Not ~/bin: Debian's
+	# ~/.profile puts ~/.local/bin (Claude Code's own `claude`) ahead of it.
+	# ~/.local/bin/claude is left alone; the installer and updater rewrite it.
+	mkdir -p ~/.local/claude-profile/bin
+	ln -sfn /usr/bin/claude-profile ~/.local/claude-profile/bin/claude
+}
+
 function claude_teleport {
 	# Move an in-progress Claude Code session between machines
 	# (https://github.com/mithro/go-claude-teleport). Installed from the
@@ -655,10 +721,10 @@ function playwright_mcp {
 	# host (systemd/user/playwright-mcp.*) instead of the official plugin's
 	# per-session `npx @playwright/mcp@latest` (13 idle copies seen on ten64,
 	# 2026-09-27). Socket-activated on 127.0.0.1:26271; see the unit comments.
-	# NB: this script defines a `claude` FUNCTION (the dot-claude step), which
-	# shadows the CLI: `command -v claude` would find the function, so look on
-	# PATH with `type -P`, and run the CLI below as `command claude`.
-	if ! type -P claude > /dev/null || ! command -v npm > /dev/null; then
+	# NB: this script defines a `claude` FUNCTION (the dot-claude step), and
+	# the first `claude` on PATH may be claude-profile's launcher, so the CLI
+	# is found and run through bin/claude-cli (see claude_in below).
+	if ! "$RCFILES/bin/claude-cli" --where > /dev/null || ! command -v npm > /dev/null; then
 		echo "playwright_mcp: claude or npm not installed, skipping" >&2
 		return 0
 	fi
@@ -698,7 +764,7 @@ function playwright_stealth_mcp {
 		return 0
 	fi
 	if [ ! -x ~/.local/share/playwright-mcp/node_modules/.bin/playwright-mcp ] ||
-		! type -P claude > /dev/null; then
+		! "$RCFILES/bin/claude-cli" --where > /dev/null; then
 		echo "playwright_stealth_mcp: playwright_mcp not installed, skipping" >&2
 		return 0
 	fi
@@ -844,10 +910,14 @@ function claude_in {
 	# `claude` function) against config directory DIR ("" is the default).
 	local dir=$1
 	shift
+	#
+	# bin/claude-cli, not `claude`: after claude_profile the first `claude` on
+	# PATH is claude-profile's launcher, which ignores CLAUDE_CONFIG_DIR and
+	# exits 2 where it cannot ask for a profile.
 	if [ -n "$dir" ]; then
-		CLAUDE_CONFIG_DIR=$dir command claude "$@"
+		CLAUDE_CONFIG_DIR=$dir "$RCFILES/bin/claude-cli" "$@"
 	else
-		command claude "$@"
+		"$RCFILES/bin/claude-cli" "$@"
 	fi
 }
 
@@ -979,7 +1049,9 @@ function tmux_saver {
 
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage
-	# (~/.claude/projects, history.jsonl, todos, episodic-memory archive) to
+	# (~/.claude and every ~/.claude-* profile: projects, history.jsonl, todos,
+	# tasks, sessions, file-history, jobs; plus the episodic-memory archive and
+	# Claude Desktop state) to
 	# big-storage:/backups/machines/<machine>/claude-sessions/. Exists because
 	# Claude Code's cleanupPeriodDays sweep deleted months of transcripts on
 	# 2026-09-12 (see bin/claude-sessions-backup.py for the design).
@@ -995,7 +1067,8 @@ function claude_sessions_backup {
 	#
 	# bash/include/claude-sessions-backup prints a warning at shell start when
 	# this machine (or, on big-storage, any machine) has gone 48h without a
-	# full backup.
+	# full backup. A machine that is retired for good is silenced there with
+	# touch /backups/machines/<machine>/claude-sessions/.retired
 	mkdir -p ~/.config/systemd/user
 	ln -sf "$RCFILES/systemd/user/claude-sessions-backup.service" \
 		~/.config/systemd/user/claude-sessions-backup.service
@@ -1007,6 +1080,20 @@ function claude_sessions_backup {
 
 # Fix permissions
 umask 022
+
+# With arguments, run only the named steps (the function names below) and stop,
+# e.g. after a change to one unit on a host where nothing else should be redone
+# or restarted:
+#   ./setup.sh claude_sessions_backup
+# Without arguments everything below runs, as on a fresh install.
+if [ $# -gt 0 ]; then
+	for STEP in "$@"; do
+		"$STEP"
+	done
+	exit 0
+fi
+
+submodules
 
 bin
 
@@ -1036,6 +1123,7 @@ clipboard_over_ssh
 ssh
 kitty_conf
 claude
+claude_profile
 claude_teleport
 playwright_mcp
 playwright_stealth_mcp

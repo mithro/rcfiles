@@ -16,6 +16,11 @@ This directory contains utility scripts that are symlinked to `~/bin/` during se
 - **`chrome-work.sh`** - Launch Chrome with work profile
 - **`chrome-profiles.py`** - Report every Chrome profile on the machine: running browser and root pid, Chrome sign-in, sync, a stale or inconsistent `SingletonLock`, the Claude in Chrome extension's state, and which password store (basic, keyring or portal) each user-data-dir's cookies and logins are encrypted with (table, Markdown or `--json`; read-only). Tests: `uv run python bin/test_chrome_profiles.py`
 
+### Claude Code
+
+- **`claude-cli`** - Run Claude Code's own `claude`, never claude-profile's launcher (for scripts: the launcher ignores `CLAUDE_CONFIG_DIR` and cannot run without a terminal). Tests: `uv run python bin/test_claude_cli.py`
+- **`claude-profile-config.py`** - Write the shared part of claude-profile's `config.json`: the accounts and the work-type configs (`code`, `infra`, `docs`, `minimal`), made from the plugins `~/.claude/settings.json` switches on. Tests: `uv run python bin/test_claude_profile_config.py`
+
 ### Development Tools
 
 - **`findpython.py`** - Find Python interpreters on the system
