@@ -108,6 +108,19 @@ SETS = {
 # A project's config: the set of the work-type config named by `base`, then
 # the project's own plugins and marketplaces, and its account.
 PROJECTS = {
+    # Chip design, and the business around it: run spreadsheets, shipping,
+    # documentation. Its plugins are ones settings.json switches on, so their
+    # marketplaces are known already.
+    "wafer-space": {
+        "base": "code",
+        "account": "claude@wafer.space",
+        "plugins": [
+            "google-sheets@mithro-personal",
+            "writing-sourced-docs@mithro-personal",
+            "document-skills@anthropic-agent-skills",
+        ],
+        "marketplaces": {},
+    },
     "fpgas-online": {
         "base": "code",
         "account": "claude@mith.ro",
