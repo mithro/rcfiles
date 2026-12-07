@@ -51,6 +51,8 @@ def run_case(tmp, fail="", with_claude=True):
         json.dump(PLUGINS, f)
     env = {
         "PATH": bindir + ":/usr/bin:/bin",
+        # claude-cli also looks in ~/.local/bin; keep it off the real one.
+        "HOME": tmp,
         "STUB_LOG": log,
         "STUB_LIST": listing,
         "STUB_FAIL": fail,

@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""claude-cli [ARGS...] — run Claude Code's own `claude`, never claude-profile.
+
+    claude-cli --where     print the path of the real binary; exit 1 if none
+    claude-cli ARGS...     exec it with ARGS
+
+On a machine set up by setup.sh's `claude_profile` step, the first `claude` on
+PATH is a symlink to claude-profile (~/.local/claude-profile/bin/claude), so
+that a session started by hand gets a profile, a cgroup and a temp directory.
+That launcher asks which profile to use, and where it cannot ask (no
+terminal: a script, a systemd unit, cron) it exits 2 unless CLAUDE_PROFILE is
+set. It also ignores CLAUDE_CONFIG_DIR.
+
+Scripts that manage a config directory (`claude mcp add`, `claude plugin
+update`, with CLAUDE_CONFIG_DIR naming the directory) therefore run this
+instead of `claude`. It finds the first `claude` on PATH that is not
+claude-profile, then the places Claude Code installs itself.
+"""
+
+import os
+import sys
+
+# The name claude-profile's binary has, whatever the symlink to it is called.
+PROFILE_BINARY = "claude-profile"
+
+
+def is_real(path):
+    return (
+        os.path.isfile(path)
+        and os.access(path, os.X_OK)
+        and os.path.basename(os.path.realpath(path)) != PROFILE_BINARY
+    )
+
+
+def real_claude(environ=os.environ):
+    """Path of Claude Code's binary, or None."""
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(directory, "claude")
+        for directory in environ.get("PATH", "").split(os.pathsep)
+        if directory
+    ]
+    # Where the native installer and the old npm-local installer put it; PATH
+    # in a systemd unit or cron job has neither.
+    candidates.append(os.path.join(home, ".local", "bin", "claude"))
+    candidates.append(os.path.join(home, ".claude", "local", "claude"))
+    for candidate in candidates:
+        if is_real(candidate):
+            return candidate
+    return None
+
+
+def main(argv):
+    claude = real_claude()
+    if argv[1:] == ["--where"]:
+        if claude is None:
+            return 1
+        print(claude)
+        return 0
+    if claude is None:
+        sys.stderr.write("claude-cli: Claude Code's `claude` is not installed\n")
+        return 127
+    os.execv(claude, [claude, *argv[1:]])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
