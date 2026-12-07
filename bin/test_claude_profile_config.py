@@ -58,8 +58,40 @@ def run(tmp, *args):
 
 def main():
     configs = mod.build_configs(all_enabled())
-    check("one config per set", sorted(configs) == sorted(mod.SETS))
-    for name, config in configs.items():
+    check(
+        "one config per set and per project",
+        sorted(configs) == sorted([*mod.SETS, *mod.PROJECTS]),
+    )
+    for name, project in mod.PROJECTS.items():
+        config = configs[name]
+        base = configs[project["base"]]
+        check(
+            f"{name}: its base's plugin switches, as a copy",
+            config["settings"]["enabledPlugins"] == base["settings"]["enabledPlugins"]
+            and config["settings"]["enabledPlugins"]
+            is not base["settings"]["enabledPlugins"],
+        )
+        check(
+            f"{name}: its own plugins, their marketplaces and its account",
+            config["plugins"] == project["plugins"]
+            and config["account"] == project["account"]
+            and all(
+                plugin.split("@")[1] in config["settings"]["extraKnownMarketplaces"]
+                for plugin in config["plugins"]
+            ),
+            config,
+        )
+        check(
+            f"{name}: from default, rules linked",
+            config["from"] == "default"
+            and config["links"] == {"rules": "~/.claude/rules"},
+        )
+        check(
+            f"{name}: its account is a shared one",
+            project["account"] in [a["email"] for a in mod.ACCOUNTS],
+        )
+    for name in mod.SETS:
+        config = configs[name]
         plugins = config["settings"]["enabledPlugins"]
         on = {plugin for plugin, enabled in plugins.items() if enabled}
         check(
