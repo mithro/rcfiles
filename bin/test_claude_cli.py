@@ -36,7 +36,11 @@ def executable(path, text):
 def run(home, path, *args):
     env = {"HOME": home, "PATH": path}
     return subprocess.run(
-        [sys.executable, SCRIPT, *args], env=env, capture_output=True, text=True, check=False
+        [sys.executable, SCRIPT, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -55,23 +59,43 @@ def main():
         path = first + ":" + os.path.dirname(real) + ":/usr/bin:/bin"
 
         proc = run(home, path, "--where")
-        check("--where skips the claude-profile link", proc.stdout.strip() == real, proc.stdout + proc.stderr)
+        check(
+            "--where skips the claude-profile link",
+            proc.stdout.strip() == real,
+            proc.stdout + proc.stderr,
+        )
         check("--where exits 0", proc.returncode == 0)
 
         proc = run(home, path, "mcp", "list")
-        check("runs the real binary with the arguments", proc.stdout.strip() == "REAL  mcp list", proc.stdout + proc.stderr)
+        check(
+            "runs the real binary with the arguments",
+            proc.stdout.strip() == "REAL  mcp list",
+            proc.stdout + proc.stderr,
+        )
 
         # Not on PATH at all (a systemd unit): the installer's place is found.
         installed = os.path.join(home, ".local", "bin", "claude")
         executable(installed, "#!/bin/sh\necho INSTALLED\n")
         proc = run(home, first + ":/usr/bin:/bin", "--version")
-        check("falls back to ~/.local/bin/claude", proc.stdout.strip() == "INSTALLED", proc.stdout + proc.stderr)
+        check(
+            "falls back to ~/.local/bin/claude",
+            proc.stdout.strip() == "INSTALLED",
+            proc.stdout + proc.stderr,
+        )
 
         os.unlink(installed)
         proc = run(home, first + ":/usr/bin:/bin", "--where")
-        check("--where exits 1 when only the launcher exists", proc.returncode == 1 and proc.stdout == "", proc.stdout)
+        check(
+            "--where exits 1 when only the launcher exists",
+            proc.returncode == 1 and proc.stdout == "",
+            proc.stdout,
+        )
         proc = run(home, first + ":/usr/bin:/bin", "--version")
-        check("exits 127 with a message when there is none", proc.returncode == 127 and "not installed" in proc.stderr, proc.stderr)
+        check(
+            "exits 127 with a message when there is none",
+            proc.returncode == 127 and "not installed" in proc.stderr,
+            proc.stderr,
+        )
 
         # bash/include/path: the launcher's directory ends up first, once.
         for label, start in (
@@ -81,22 +105,35 @@ def main():
         ):
             proc = subprocess.run(
                 ["bash", "-c", '. "$1"; echo "$PATH"', "bash", PATH_INCLUDE],
-                env={"HOME": home, "PATH": start}, capture_output=True, text=True, check=False,
+                env={"HOME": home, "PATH": start},
+                capture_output=True,
+                text=True,
+                check=False,
             )
             parts = proc.stdout.strip().split(":")
             check(
-                "path include puts the launcher first, once (%s)" % label,
-                parts[0] == first and parts.count(first) == 1 and "" not in parts
-                and "/usr/bin" in parts and "/bin" in parts,
+                f"path include puts the launcher first, once ({label})",
+                parts[0] == first
+                and parts.count(first) == 1
+                and "" not in parts
+                and "/usr/bin" in parts
+                and "/bin" in parts,
                 proc.stdout + proc.stderr,
             )
 
         os.unlink(os.path.join(first, "claude"))
         proc = subprocess.run(
             ["bash", "-c", '. "$1"; echo "$PATH"', "bash", PATH_INCLUDE],
-            env={"HOME": home, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=False,
+            env={"HOME": home, "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        check("path include adds nothing without the launcher", first not in proc.stdout, proc.stdout)
+        check(
+            "path include adds nothing without the launcher",
+            first not in proc.stdout,
+            proc.stdout,
+        )
 
     return 1 if failures else 0
 
