@@ -16,9 +16,11 @@ import contextlib
 import datetime
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,6 +52,35 @@ def case(name, ok, detail=""):
         FAILED.append(name)
 
 
+def call_run():
+    """csb.run(), giving this process its SIGTERM handler back afterwards."""
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        return csb.run()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+DESKTOP_FILES = [
+    "claude-code-sessions/acct/org/local_1.json",
+    "claude_desktop_config.json",
+    "config.json",
+    "Cookies",
+    "Cookies-journal",
+    "Cache/x",
+    "Code Cache/js/x",
+    "Local Storage/leveldb/000003.log",
+    "claude-code/2.1.325/claude",
+    "vm_bundles/claudevm.bundle/sessiondata.img",
+    "declarative.db",
+    "top.lock",
+    "top.tmp",
+    "scratch-workspaces/a/uv.lock",
+    "scratch-workspaces/a/x.tmp",
+    "dir.tmp/x",
+]
+
+
 def make_tree(root: pathlib.Path):
     """A home-like tree: a projects dir with one real and one symlinked project."""
     projects = root / "claude" / "projects"
@@ -61,36 +92,36 @@ def make_tree(root: pathlib.Path):
     (projects / "-home-linked").symlink_to(other)
     (projects / "odd[name]").mkdir()
     (root / "claude" / "history.jsonl").write_text("history\n")
-    # A Claude Desktop config dir with state worth keeping and state that is
-    # cache or credentials (names as found in ~/.config/Claude).
+    # A Claude Desktop config dir. Every file must arrive, whatever its name.
     desktop = root / "desktop"
-    for d in ("claude-code-sessions/acct/org", "Code Cache/js", "claude-code/2.1.325"):
-        (desktop / d).mkdir(parents=True)
-    (desktop / "claude-code-sessions/acct/org/local_1.json").write_text("{}\n")
-    (desktop / "claude_desktop_config.json").write_text("{}\n")
-    (desktop / "Code Cache/js/x").write_text("cache\n")
-    (desktop / "claude-code/2.1.325/claude").write_text("binary\n")
-    (desktop / "config.json").write_text('{"oauth:tokenCache": "secret"}\n')
-    (desktop / "Cookies").write_text("cookies\n")
-    (desktop / "Cookies-journal").write_text("")
-    # Excluded names deeper down must be kept: the excludes are top-level only.
-    (desktop / "scratch-workspaces/Cache").mkdir(parents=True)
-    (desktop / "scratch-workspaces/Cache/keep").write_text("user file\n")
-    (desktop / "scratch-workspaces/config.json").write_text("{}\n")
-    # An excluded entry that is a symlink to a directory elsewhere must not be
-    # followed by plan_jobs' separate linked-directory job.
+    for name in DESKTOP_FILES:
+        f = desktop / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(f"content of {name}\n")
+        f.chmod(0o600)
+    # What Claude Desktop keeps while it runs: a link to a socket in /tmp (a
+    # fifo stands in for it). Left out by --safe-links, and nothing to report.
+    os.mkfifo(root / "singleton")
+    (desktop / "SingletonSocket").symlink_to(root / "singleton")
+    # A source with top-level excludes, for the filter mechanism itself (no
+    # real source has filters). An excluded entry that is a symlink to a
+    # directory elsewhere must not be followed by plan_jobs' separate
+    # linked-directory job.
     elsewhere = root / "elsewhere-local-storage"
     elsewhere.mkdir()
     (elsewhere / "leveldb").write_text("session token\n")
-    (desktop / "Local Storage").symlink_to(elsewhere)
-    # Take the desktop filters from the real SOURCES so a broken wiring there
-    # is caught; only the path is swapped for the test tree.
-    filters = next(f for _s, n, f in csb.SOURCES if n == "claude-desktop")
+    filtered = root / "filtered"
+    (filtered / "Cache").mkdir(parents=True)
+    (filtered / "Cache/x").write_text("cache\n")
+    (filtered / "sub/Cache").mkdir(parents=True)
+    (filtered / "sub/Cache/keep").write_text("kept\n")
+    (filtered / "Linked dir").symlink_to(elsewhere)
     return [
         (str(projects), "projects", []),
         (str(root / "claude" / "history.jsonl"), "history.jsonl", []),
         (str(root / "claude" / "todos"), "todos", []),
-        (str(desktop), "claude-desktop", filters),
+        (str(desktop), "claude-desktop", []),
+        (str(filtered), "filtered", ["--exclude=/Cache", "--exclude=/Linked*"]),
     ]
 
 
@@ -98,7 +129,8 @@ def test_plan_shapes():
     with tempfile.TemporaryDirectory(dir=HERE) as td:
         root = pathlib.Path(td)
         sources = make_tree(root)
-        jobs = csb.plan_jobs(sources, "tim@host:")
+        problems = []
+        jobs = csb.plan_jobs(sources, "tim@host:", problems)
         by_dest = {
             dest: (label, extra, src) for label, extra, src, dest in jobs if dest
         }
@@ -125,8 +157,13 @@ def test_plan_shapes():
         )
         case(
             "an excluded symlinked directory gets no separate job",
-            not any("Local Storage" in d for d in by_dest),
+            not any("Linked dir" in d for d in by_dest),
             list(by_dest),
+        )
+        case(
+            "a link to a socket, or one that is excluded, is nothing to report",
+            problems == [],
+            problems,
         )
         case(
             "a missing source is reported, not transferred",
@@ -305,7 +342,7 @@ def test_cannot_start_and_lock():
         log = io.StringIO()
         try:
             with contextlib.redirect_stderr(log):
-                code = csb.main()
+                code = call_run()
         finally:
             csb.shutil.which = real_which
         case(
@@ -514,7 +551,7 @@ def test_through_rrsync():
 
 
 def test_run():
-    """run()/main() as on big-storage (the local-copy branch), start to finish."""
+    """run() as on big-storage (the local-copy branch), start to finish, in-process."""
     if shutil.which("rsync") is None:
         print("skip run cases: rsync not installed")
         return
@@ -527,6 +564,7 @@ def test_run():
         csb.os.path.ismount,
         csb.run_rsync,
         csb.plan_jobs,
+        csb.LAST_SOURCES,
     )
     with tempfile.TemporaryDirectory(dir=HERE) as td:
         home = pathlib.Path(td)
@@ -536,6 +574,8 @@ def test_run():
         csb.BACKUP_ROOT = home / "backups"
         csb.SOURCES = sources[:2]
         csb.profile_sources = lambda _home: sources[2:]
+        # In-process, "~" is the real home: never the real ~/.config/Claude.
+        csb.LAST_SOURCES = []
         csb.socket.gethostname = lambda: "big-storage"
         csb.os.path.ismount = lambda _p: True
         dest = home / "backups" / "big-storage.welland.mithis.com" / "claude-sessions"
@@ -544,7 +584,7 @@ def test_run():
         def go():
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = csb.main()
+                code = call_run()
             return code, out.getvalue(), err.getvalue()
 
         try:
@@ -652,6 +692,7 @@ def test_run():
                 csb.os.path.ismount,
                 csb.run_rsync,
                 csb.plan_jobs,
+                csb.LAST_SOURCES,
             ) = saved
 
 
@@ -774,6 +815,9 @@ def test_real_rsync_layout():
         dest.mkdir()
         for round_no in (1, 2):
             (root / "claude" / "history.jsonl").write_text("history\n" * round_no)
+            if round_no == 2:
+                (root / "desktop/top.lock").unlink()
+                shutil.rmtree(root / "claude/projects/-home-real")
             for _label, extra, src, dst in csb.plan_jobs(sources, f"{dest}/"):
                 if src is None:
                     continue
@@ -809,42 +853,248 @@ def test_real_rsync_layout():
             (dest / "history.jsonl").read_text() == "history\n" * 2,
         )
         desk = dest / "claude-desktop"
-        case(
-            "desktop session index copied",
-            (desk / "claude-code-sessions/acct/org/local_1.json").exists(),
-        )
-        case(
-            "desktop config copied",
-            (desk / "claude_desktop_config.json").exists(),
-        )
-        left_out = [
+        bad = [
             n
-            for n in (
-                "Code Cache",
-                "claude-code",
-                "config.json",
-                "Cookies",
-                "Cookies-journal",
-                "Local Storage",
-            )
-            if (desk / n).exists() or (desk / n).is_symlink()
+            for n in DESKTOP_FILES
+            if not (desk / n).is_file()
+            or (desk / n).read_text() != f"content of {n}\n"
+            or (desk / n).stat().st_mode & 0o777 != 0o600
         ]
+        case("every desktop file arrives, with its mode, and stays", not bad, bad)
+        filt = dest / "filtered"
         case(
-            "desktop caches, binaries and credentials left out", not left_out, left_out
+            "a top-level exclude leaves the entry out",
+            not (filt / "Cache").exists(),
         )
         case(
-            "excluded names below the top level are kept",
-            (desk / "scratch-workspaces/Cache/keep").exists()
-            and (desk / "scratch-workspaces/config.json").exists(),
+            "an excluded name below the top level is kept",
+            (filt / "sub/Cache/keep").exists(),
+        )
+        case(
+            "an excluded symlinked directory is not sent",
+            not (filt / "Linked dir").exists()
+            and not (filt / "Linked dir").is_symlink(),
         )
 
+
+def test_config():
     case(
-        "the real SOURCES include Claude Desktop with its excludes",
-        any(
-            name == "claude-desktop" and "--exclude=/config.json" in filters
-            for _src, name, filters in csb.SOURCES
-        ),
+        "the sources are exactly what must be backed up, unfiltered, Desktop last",
+        [*csb.SOURCES, *csb.LAST_SOURCES]
+        == [
+            ("~/.claude/projects", "projects", []),
+            ("~/.claude/history.jsonl", "history.jsonl", []),
+            ("~/.claude/todos", "todos", []),
+            ("~/.claude/tasks", "tasks", []),
+            ("~/.claude/sessions", "sessions", []),
+            ("~/.claude/file-history", "file-history", []),
+            ("~/.claude/jobs", "jobs", []),
+            ("~/.config/superpowers/conversation-archive", "conversation-archive", []),
+            ("~/.config/Claude", "claude-desktop", []),
+        ]
+        and csb.LAST_SOURCES == [("~/.config/Claude", "claude-desktop", [])],
     )
+    case(
+        "RSYNC_OPTS has nothing that deletes or truncates, and filters only unsafe links",
+        csb.RSYNC_OPTS
+        == [
+            "-a",
+            "--sparse",
+            "--partial-dir=.rsync-partial",
+            "--mkpath",
+            "--safe-links",
+            "--timeout=900",
+            "--stats",
+        ],
+    )
+    case("transfers over ssh are compressed", csb.RSYNC_REMOTE_OPTS == ["-z"])
+    case("only 0 and 24 count as success", csb.RSYNC_OK == (0, 24))
+    case("ssh ignores the user's config", "-F /dev/null" in csb.SSH)
+
+
+# A stand-in rsync: logs its arguments, then fails or hangs as the test asks.
+FAKE_RSYNC = """#!/usr/bin/env python3
+import json, os, sys, time
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+mode = os.environ["FAKE_MODE"]
+if mode == "hang":
+    time.sleep(60)
+marker = sys.argv[-2].endswith(".last-backup")
+sys.exit(23 if mode == "fail" or (mode == "marker" and marker) else 0)
+"""
+
+# A stand-in ssh for close_master(): no master socket was ever made.
+FAKE_SSH_CLIENT = """#!/usr/bin/env python3
+import sys
+sys.stderr.write("Control socket connect(x): No such file or directory\\n")
+sys.exit(255)
+"""
+
+# Runs the real script as if on big-storage, with /backups inside the test tree.
+AS_BIG_STORAGE = """
+import importlib.util, os, pathlib, socket, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("csb", sys.argv[1])
+csb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(csb)
+socket.gethostname = lambda: "big-storage"
+os.path.ismount = lambda p: os.environ["FAKE_MODE"] != "unmounted"
+csb.BACKUP_ROOT = pathlib.Path(sys.argv[2])
+sys.exit(csb.run())
+"""
+
+OTHER = "other.example: last backup long ago"
+
+
+def run_script(mode: str, local: bool):
+    """Run the script with a stand-in rsync; return what it did and left behind."""
+    with tempfile.TemporaryDirectory(dir=HERE) as td:
+        home = pathlib.Path(td)
+        (home / "bin").mkdir()
+        fake = home / "bin/rsync"
+        fake.write_text(FAKE_RSYNC)
+        fake.chmod(0o755)
+        (home / "bin/ssh").write_text(FAKE_SSH_CLIENT)
+        (home / "bin/ssh").chmod(0o755)
+        (home / ".claude-work/projects").mkdir(parents=True)
+        (home / ".claude-work/history.jsonl").write_text("x")
+        for src, _name, _filters in [*csb.SOURCES, *csb.LAST_SOURCES]:
+            path = home / src.removeprefix("~/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix:
+                path.write_text("x")
+            else:
+                path.mkdir()
+        (home / "elsewhere").mkdir()
+        (home / ".claude/projects/linked").symlink_to(home / "elsewhere")
+        root = home / "backups"
+        dest = root / "big-storage.welland.mithis.com/claude-sessions"
+        dest.mkdir(parents=True)
+        dest.chmod(0o755)
+        if mode != "nokey":
+            (home / ".ssh/keys").mkdir(parents=True)
+            (home / ".ssh/keys/claude-sessions-backup").write_text("")
+        state = home / "state/claude-sessions-backup"
+        state.mkdir(parents=True)
+        (state / "last-success").write_text("2026-01-01T00:00:00Z\n")
+        (state / "warning").write_text(f"claude-sessions-backup: {OTHER}\n")
+        log = home / "log"
+        script = os.path.join(HERE, "claude-sessions-backup.py")
+        if local:
+            (home / "wrap.py").write_text(AS_BIG_STORAGE)
+            cmd = [sys.executable, str(home / "wrap.py"), script, str(root)]
+        else:
+            # A fixed hostname, so this never takes big-storage's local path.
+            (home / "wrap.py").write_text(
+                AS_BIG_STORAGE.replace('"big-storage"', '"test.example"')
+            )
+            cmd = [sys.executable, str(home / "wrap.py"), script, str(root)]
+        env = {
+            **os.environ,
+            "HOME": td,
+            "XDG_STATE_HOME": str(home / "state"),
+            "PATH": f"{home}/bin:{os.environ['PATH']}",
+            "SSH_AUTH_SOCK": "",
+            "FAKE_LOG": str(log),
+            "FAKE_MODE": mode,
+        }
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            if mode == "hang":
+                deadline = time.monotonic() + 20
+                while not log.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                proc.terminate()
+            out, _ = proc.communicate(timeout=30)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        calls = log.read_text().splitlines() if log.exists() else []
+        return {
+            "home": td,
+            "code": proc.returncode,
+            "out": out,
+            "calls": [json.loads(c) for c in calls],
+            "warning": (state / "warning").read_text(),
+            "failing": (state / "failing-since").exists(),
+            "mode": dest.stat().st_mode & 0o777,
+            "stamped": (dest / ".last-backup").exists(),
+        }
+
+
+def expected_calls(home: str, local: bool):
+    """Every rsync command a successful run must issue, in order, exactly."""
+    opts = list(csb.RSYNC_OPTS)
+    dst = f"{home}/backups/big-storage.welland.mithis.com/claude-sessions/"
+    if not local:
+        key = f"{home}/.ssh/keys/claude-sessions-backup"
+        ssh = csb.SSH.replace(str(csb.KEY), key).replace(
+            str(csb.STATE_DIR), f"{home}/state/claude-sessions-backup"
+        )
+        opts += ["-z", "-e", ssh]
+        dst = f"tim@{csb.BACKUP_HOST}:"
+    h = f"{home}/"
+    work = f"{h}.claude-work/"
+    return [
+        [*opts, "--exclude=/linked", f"{h}.claude/projects/", f"{dst}projects/"],
+        [*opts, f"{h}elsewhere/", f"{dst}projects/linked/"],
+        [*opts, f"{h}.claude/history.jsonl", f"{dst}./"],
+        [*opts, f"{h}.claude/todos/", f"{dst}todos/"],
+        [*opts, f"{h}.claude/tasks/", f"{dst}tasks/"],
+        [*opts, f"{h}.claude/sessions/", f"{dst}sessions/"],
+        [*opts, f"{h}.claude/file-history/", f"{dst}file-history/"],
+        [*opts, f"{h}.claude/jobs/", f"{dst}jobs/"],
+        [
+            *opts,
+            f"{h}.config/superpowers/conversation-archive/",
+            f"{dst}conversation-archive/",
+        ],
+        [*opts, f"{work}projects/", f"{dst}profiles/.claude-work/projects/"],
+        [*opts, f"{work}history.jsonl", f"{dst}profiles/.claude-work/"],
+        [*opts, f"{h}.config/Claude/", f"{dst}claude-desktop/"],
+    ]
+
+
+def test_main_outcomes():
+    """What does each way of ending send, and what state does it leave?"""
+    codes = {"ok": 0, "fail": 1, "marker": 1, "hang": 143, "nokey": 2, "unmounted": 2}
+    runs = [(m, False) for m in ("ok", "fail", "marker", "hang", "nokey")]
+    runs += [(m, True) for m in ("ok", "fail", "hang", "unmounted")]
+    for mode, local in runs:
+        where = f"{mode}/{'local' if local else 'ssh'}"
+        r = run_script(mode, local)
+        ok = mode == "ok"
+        case(f"{where}: exit status", r["code"] == codes[mode], r)
+        case(f"{where}: failing-since only on failure", r["failing"] != ok, r)
+        case(
+            f"{where}: this machine warned about only on failure",
+            ("this machine last succeeded 2026-01-01" in r["warning"]) != ok,
+            r,
+        )
+        if mode in ("hang", "nokey", "unmounted"):
+            case(
+                f"{where}: warnings about other machines kept", OTHER in r["warning"], r
+            )
+        if local:
+            case(f"{where}: .last-backup only on success", r["stamped"] == ok, r)
+            if mode != "unmounted":
+                case(f"{where}: destination made 0700", r["mode"] == 0o700, r)
+        elif mode in ("ok", "fail", "hang"):
+            sent = any(c[-2].endswith(".last-backup") for c in r["calls"])
+            case(f"{where}: marker only after success", sent == ok, r)
+        if ok:
+            want = expected_calls(r["home"], local)
+            case(f"{where}: exact rsync commands", r["calls"][: len(want)] == want, r)
 
 
 def test_run_rsync():
@@ -1059,6 +1309,8 @@ if __name__ == "__main__":
     test_escape()
     test_real_rsync_layout()
     test_run_rsync()
+    test_config()
+    test_main_outcomes()
     test_stale_machines()
     test_update_state()
     if FAILED:

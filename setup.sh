@@ -578,13 +578,16 @@ function claude {
 		git clone git@github.com:mithro/dot-claude.git "$DOT_CLAUDE_DIR"
 	fi
 
-	# Create ~/.claude symlink if it doesn't exist
-	if [ ! -e ~/.claude ]; then
-		echo "Creating ~/.claude symlink to $DOT_CLAUDE_DIR"
-		ln -s "$DOT_CLAUDE_DIR" ~/.claude
-	elif [ ! -L ~/.claude ]; then
-		echo "Warning: ~/.claude exists but is not a symlink"
-		echo "Please manually fix this before continuing."
+	# ~/.claude is a real directory that Claude Code fills with its own
+	# state. dot-claude's install.py links the few configuration files into
+	# it (settings.json, CLAUDE.md, the status line script) and never
+	# overwrites one that differs. Where ~/.claude is still the old symlink
+	# to the whole checkout it migrates, but refuses while claude is running;
+	# then exit every session and run it again from a plain shell.
+	if [ -x "$DOT_CLAUDE_DIR/install.py" ]; then
+		"$DOT_CLAUDE_DIR/install.py" --apply || echo "Warning: dot-claude install.py did not finish; see its output above" >&2
+	else
+		echo "Warning: $DOT_CLAUDE_DIR/install.py missing; update the dot-claude checkout" >&2
 	fi
 
 	# claude-notify-gnome provides the desktop notification hook referenced
@@ -618,6 +621,61 @@ function claude {
 	# Plugins never update themselves; a stale one is how transcripts were
 	# lost in 2026. Refresh all marketplaces and update every user plugin.
 	"$RCFILES/bin/claude-plugins-update.py" || echo "Warning: some Claude plugins did not update"
+}
+
+function claude_profile {
+	# Hosts with Claude Code. claude-profile
+	# (https://github.com/mithro/go-claude-profile) launches Claude Code in a
+	# per-account profile (~/.claude-NAME), inside a resource-limited systemd
+	# scope, with its temp files on disk. This step installs the package, the
+	# per-user units, and makes a plain `claude` run it.
+	if ! "$RCFILES/bin/claude-cli" --where > /dev/null; then
+		echo "claude_profile: Claude Code not installed, skipping" >&2
+		return 0
+	fi
+
+	# Hosts whose apt sources are ansible-managed already carry the repo
+	# (through the apt proxy); a second source beside it fails the
+	# apt_sources role's proxy-bypass assert (same guard as tmux_saver). A
+	# .list from an earlier hand install is left alone too.
+	if ! grep -qs 'go-claude-profile' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; then
+		# Each suite is a separate flat repository. The binaries are static
+		# Go, so trixie is used on every machine (as for claude_teleport).
+		local suite=trixie
+		local base=https://apt-proxy.welland.mithis.com/go-claude-profile
+		if ! curl -fsSL --max-time 6 -o /dev/null "$base/$suite/InRelease"; then
+			base=https://mith.ro/go-claude-profile
+		fi
+		if ! curl -fsSL --max-time 15 -o /dev/null "$base/$suite/InRelease"; then
+			echo "claude_profile: repo unreachable at $base/$suite, skipping" >&2
+			return 0
+		fi
+		echo "Adding go-claude-profile apt repo from $base/$suite ..."
+		sudo install -d -m0755 /etc/apt/keyrings
+		curl -fsSL "$base/go-claude-profile.gpg" \
+			| sudo tee /etc/apt/keyrings/go-claude-profile.gpg > /dev/null
+		sudo chmod 0644 /etc/apt/keyrings/go-claude-profile.gpg
+		printf 'Types: deb\nURIs: %s/%s/\nSuites: ./\nSigned-By: /etc/apt/keyrings/go-claude-profile.gpg\n' "$base" "$suite" \
+			| sudo tee /etc/apt/sources.list.d/go-claude-profile.sources > /dev/null
+	fi
+	# Non-fatal, like tmux_saver: a failed update must not stop the rest.
+	sudo apt-get update || true
+	if ! sudo apt-get -y install claude-profile; then
+		echo "claude_profile: install failed, skipping setup" >&2
+		return 0
+	fi
+
+	# Per-user files: slice units, the temp directory's cleanup rule. Run
+	# again on every setup, as the README says to after adding a profile.
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" claude-profile setup install ||
+		echo "claude_profile: setup install failed; see claude-profile doctor" >&2
+
+	# Make a plain `claude` run claude-profile: a symlink in a directory of
+	# its own, which bash/include/path puts first on PATH. Not ~/bin: Debian's
+	# ~/.profile puts ~/.local/bin (Claude Code's own `claude`) ahead of it.
+	# ~/.local/bin/claude is left alone; the installer and updater rewrite it.
+	mkdir -p ~/.local/claude-profile/bin
+	ln -sfn /usr/bin/claude-profile ~/.local/claude-profile/bin/claude
 }
 
 function claude_teleport {
@@ -654,22 +712,17 @@ function playwright_mcp {
 	# Hosts with Claude Code. ONE shared, sandboxed Playwright MCP server per
 	# host (systemd/user/playwright-mcp.*) instead of the official plugin's
 	# per-session `npx @playwright/mcp@latest` (13 idle copies seen on ten64,
-	# 2026-09-27). Socket-activated on 127.0.0.1:8931; see the unit comments.
-	# NB: this script defines a `claude` FUNCTION (the dot-claude step), which
-	# shadows the CLI: `command -v claude` would find the function, so look on
-	# PATH with `type -P`, and run the CLI below as `command claude`.
-	if ! type -P claude > /dev/null || ! command -v npm > /dev/null; then
+	# 2026-09-27). Socket-activated on 127.0.0.1:26271; see the unit comments.
+	# NB: this script defines a `claude` FUNCTION (the dot-claude step), and
+	# the first `claude` on PATH may be claude-profile's launcher, so the CLI
+	# is found and run through bin/claude-cli (see claude_in below).
+	if ! "$RCFILES/bin/claude-cli" --where > /dev/null || ! command -v npm > /dev/null; then
 		echo "playwright_mcp: claude or npm not installed, skipping" >&2
 		return 0
 	fi
 
 	local prefix=~/.local/share/playwright-mcp
 	local cache=~/.cache/playwright-mcp
-	local pkg="$prefix/node_modules/@playwright/mcp/package.json"
-	local before=""
-	if [ -f "$pkg" ]; then
-		before=$(node -p "require('$pkg').version")
-	fi
 
 	# Pinned server + the Chromium build that exact Playwright expects, in a
 	# private browser dir (the unit's sandbox can only write under $cache).
@@ -679,45 +732,185 @@ function playwright_mcp {
 	# ReadWritePaths= fails the unit if a (non-optional) path is missing.
 	mkdir -p "$cache/output" "$cache/browsers" "$cache/xdg-cache" "$cache/xdg-config"
 
-	mkdir -p ~/.config/systemd/user
-	local unit
-	for unit in playwright-mcp.socket playwright-mcp-proxy.service playwright-mcp.service; do
-		ln -sf "$RCFILES/systemd/user/$unit" ~/.config/systemd/user/$unit
-	done
-	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload || true
-	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now playwright-mcp.socket || true
-	# A running server keeps the old version until it idles out; only bounce it
-	# when the version actually changed (this ends open browser sessions).
-	if [ -n "$before" ] && [ "$before" != "$PLAYWRIGHT_MCP_VERSION" ]; then
-		XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user stop \
-			playwright-mcp-proxy.service playwright-mcp.service || true
-	fi
+	# The version is part of the fingerprint: a running server keeps the old
+	# version until it is bounced (which ends its open browser sessions).
+	mcp_socket_units playwright-mcp "$PLAYWRIGHT_MCP_VERSION"
 
 	# Point Claude Code at the shared server, and turn off the per-session
 	# plugin it replaces (harmless if that plugin was never installed).
-	if ! command claude mcp get playwright > /dev/null; then
-		command claude mcp add --scope user --transport http playwright http://127.0.0.1:8931/mcp
+	claude_mcp_http playwright http://127.0.0.1:26271/mcp
+	claude_plugin_disable playwright@claude-plugins-official
+}
+
+function playwright_stealth_mcp {
+	# Hosts with google-chrome AND a remote display to show it on (Chrome
+	# Remote Desktop :20 and/or TigerVNC :99) -- in practice desktop. A shared
+	# HEADED Playwright MCP server driving the real google-chrome, replacing a
+	# per-session stdio `playwright-stealth` server. Socket-activated on
+	# 127.0.0.1:26272; see systemd/user/playwright-stealth-mcp.service.
+	# Reuses playwright_mcp()'s pinned install, so must run after it.
+	if [ ! -x /usr/bin/google-chrome ] ||
+		{ [ ! -x /opt/google/chrome-remote-desktop/chrome-remote-desktop ] &&
+			! command -v Xtigervnc > /dev/null; }; then
+		echo "playwright_stealth_mcp: no google-chrome + CRD/TigerVNC, skipping" >&2
+		return 0
 	fi
-	command claude plugin disable playwright@claude-plugins-official || true
+	if [ ! -x ~/.local/share/playwright-mcp/node_modules/.bin/playwright-mcp ] ||
+		! "$RCFILES/bin/claude-cli" --where > /dev/null; then
+		echo "playwright_stealth_mcp: playwright_mcp not installed, skipping" >&2
+		return 0
+	fi
+
+	local cache=~/.cache/playwright-stealth-mcp
+	local state=~/.config/playwright-mcp/stealth-storage-state.json
+	# ReadWritePaths= fails the unit if a (non-optional) path is missing.
+	mkdir -p "$cache/output" "$cache/xdg-cache" "$cache/xdg-config" ~/.config/playwright-mcp
+	# --storage-state must exist. Start empty; it holds live cookies once
+	# filled by ~/bin/playwright-mcp-export-storage-state.js, so keep it 0600.
+	if [ ! -f "$state" ]; then
+		(umask 077 && echo '{"cookies": [], "origins": []}' > "$state")
+	fi
+
+	mcp_socket_units playwright-stealth-mcp "$PLAYWRIGHT_MCP_VERSION"
+	claude_mcp_http playwright-stealth http://127.0.0.1:26272/mcp
 }
 
 function ngsw_mcp {
 	# Hosts with python3-netgear-switch-library (ten64). Shared, socket-activated
-	# netgear switch MCP server on 127.0.0.1:8765 (systemd/user/ngsw-mcp.*),
-	# used by dot-claude's netgear-switch plugin. Needs ~/.config/ngsw/
-	# inventory.toml + get-cred.sh, which hold site config and are not in this
-	# (public) repo.
+	# netgear switch MCP server on 127.0.0.1:26273 (systemd/user/ngsw-mcp.*),
+	# used by dot-claude's netgear-switch plugin (which carries the URL). Needs
+	# ~/.config/ngsw/inventory.toml + get-cred.sh, which hold site config and
+	# are not in this (public) repo.
 	if [ ! -x /usr/bin/ngsw-mcp ]; then
 		echo "ngsw_mcp: ngsw-mcp not installed, skipping" >&2
 		return 0
 	fi
-	mkdir -p ~/.config/systemd/user
-	local unit
-	for unit in ngsw-mcp.socket ngsw-mcp-proxy.service ngsw-mcp.service; do
-		ln -sf "$RCFILES/systemd/user/$unit" ~/.config/systemd/user/$unit
+	mcp_socket_units ngsw-mcp
+}
+
+function mcp_socket_units {
+	# mcp_socket_units NAME [EXTRA]: install one socket-activated MCP stack --
+	# NAME.socket -> NAME-proxy.service -> NAME.service -- and enable the
+	# socket. When the units (or EXTRA, e.g. a pinned server version) differ
+	# from the last install, restart the socket and stop the proxy + server so
+	# everything comes back on the new config: a running .socket keeps its old
+	# ListenStream=, and a running server its old ExecStart=, until bounced
+	# (seen moving the ports, 2026-10-01). Claude Code clients get a 404 for
+	# their lost MCP session and transparently re-initialize (verified
+	# 2026-10-01); a stealth/playwright browser's open tabs are lost. Helper
+	# scripts the units run (~/bin/wait-listen.py, ~/bin/playwright-mcp-*) are
+	# not fingerprinted: they are read afresh at every server start anyway.
+	# The first run on a host (no stamp yet) always bounces.
+	local name=$1 extra=${2:-}
+	local units=("$name.socket" "$name-proxy.service" "$name.service")
+	local stamp=~/.local/state/rcfiles/$name.fingerprint
+	local unit fingerprint
+	mkdir -p ~/.config/systemd/user ~/.local/state/rcfiles
+	for unit in "${units[@]}"; do
+		ln -sf "$RCFILES/systemd/user/$unit" ~/.config/systemd/user/"$unit"
 	done
+	fingerprint=$(cd "$RCFILES/systemd/user" && { cat "${units[@]}" && echo "$extra"; } | sha256sum)
 	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload || true
-	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now ngsw-mcp.socket || true
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now "$name.socket" || true
+	if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$fingerprint" ]; then
+		XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user stop \
+			"$name-proxy.service" "$name.service" || true
+		XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user reset-failed "$name.socket" || true
+		# Only record the new fingerprint once the bounce worked, so a
+		# transient failure (e.g. port briefly busy) is retried next run.
+		if ! XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user restart "$name.socket"; then
+			echo "mcp_socket_units: restarting $name.socket failed; will retry next run" >&2
+			return 0
+		fi
+	fi
+	echo "$fingerprint" > "$stamp"
+}
+
+function claude_config_dirs {
+	# Every Claude Code config directory on this host, one per line: "" for
+	# the default (~/.claude, whose user-scope MCP servers live in
+	# ~/.claude.json), then each claude-profile profile (~/.claude-NAME, run
+	# with CLAUDE_CONFIG_DIR, its MCP servers in ~/.claude-NAME/.claude.json).
+	# User-scope MCP servers and plugin switches are per directory, so a
+	# change made only in the default never reaches sessions in a profile
+	# (seen on x1c-work, 2026-12-07: 38 of 41 sessions were in a profile).
+	local dir
+	echo ""
+	for dir in ~/.claude-*/; do
+		dir=${dir%/}
+		# A profile is a directory Claude Code has written its .claude.json
+		# into; skip anything else (and links, which share another's files).
+		if [ ! -L "$dir" ] && [ -f "$dir/.claude.json" ] && [ ! -L "$dir/.claude.json" ]; then
+			echo "$dir"
+		fi
+	done
+}
+
+function claude_mcp_http {
+	# claude_mcp_http NAME URL: register a user-scope HTTP MCP server with
+	# Claude Code, or re-point an existing NAME (of any transport) at URL, in
+	# every config directory (claude_config_dirs). A bare
+	# `claude mcp get || add` would leave old URLs behind forever.
+	# Never fails: .claude.json is rewritten constantly by running sessions,
+	# and a torn read must not abort the rest of setup.sh (set -e).
+	local name=$1 url=$2 dir
+	while IFS= read -r dir; do
+		claude_mcp_http_in "$dir" "$name" "$url"
+	done < <(claude_config_dirs)
+}
+
+function claude_mcp_http_in {
+	# claude_mcp_http_in DIR NAME URL: claude_mcp_http for one config
+	# directory ("" is the default).
+	local dir=$1 name=$2 url=$3 entry="" json label
+	if [ -n "$dir" ]; then
+		json=$dir/.claude.json
+		label=$dir
+	else
+		json=~/.claude.json
+		label="default profile"
+	fi
+	if [ -f "$json" ]; then
+		if ! entry=$(jq -r --arg n "$name" \
+			'.mcpServers[$n] // empty | "\(.type // "")\t\(.url // "")"' "$json"); then
+			echo "claude_mcp_http: cannot read $json; $name not checked" >&2
+			return 0
+		fi
+	fi
+	if [ "$entry" = $'http\t'"$url" ]; then
+		return 0
+	fi
+	if [ -n "$entry" ]; then
+		claude_in "$dir" mcp remove --scope user "$name" ||
+			echo "claude_mcp_http: removing old $name ($label) failed" >&2
+	fi
+	claude_in "$dir" mcp add --scope user --transport http "$name" "$url" ||
+		echo "claude_mcp_http: adding $name -> $url ($label) failed" >&2
+}
+
+function claude_plugin_disable {
+	# claude_plugin_disable PLUGIN: switch PLUGIN off in every config
+	# directory (claude_config_dirs). Harmless where it is not installed.
+	local plugin=$1 dir
+	while IFS= read -r dir; do
+		claude_in "$dir" plugin disable "$plugin" > /dev/null || true
+	done < <(claude_config_dirs)
+}
+
+function claude_in {
+	# claude_in DIR ARGS...: run the Claude Code CLI (not this script's
+	# `claude` function) against config directory DIR ("" is the default).
+	local dir=$1
+	shift
+	#
+	# bin/claude-cli, not `claude`: after claude_profile the first `claude` on
+	# PATH is claude-profile's launcher, which ignores CLAUDE_CONFIG_DIR and
+	# exits 2 where it cannot ask for a profile.
+	if [ -n "$dir" ]; then
+		CLAUDE_CONFIG_DIR=$dir "$RCFILES/bin/claude-cli" "$@"
+	else
+		"$RCFILES/bin/claude-cli" "$@"
+	fi
 }
 
 function tmux_persistence {
@@ -922,8 +1115,10 @@ clipboard_over_ssh
 ssh
 kitty_conf
 claude
+claude_profile
 claude_teleport
 playwright_mcp
+playwright_stealth_mcp
 ngsw_mcp
 tmux_pkg
 tmux_persistence

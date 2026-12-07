@@ -26,9 +26,14 @@ sessions and already land in ~/.claude/projects. ~/.config/Claude holds what
 the app adds on top: the session index (claude-code-sessions/: titles, cwd,
 cliSessionId, starred/archived), Cowork state (local-agent-mode-sessions/),
 scratch workspaces, git-shadow refs, claude_desktop_config.json (MCP servers,
-preferences) and logs. DESKTOP_EXCLUDES leaves out caches, the bundled Claude
-Code binaries (~350 MB per version) and the Chromium login/browser state
-(Cookies, config.json's oauth:tokenCache, Local Storage, IndexedDB, ...).
+preferences) and logs. Nothing in it is excluded: login state (config.json's
+oauth:tokenCache, Cookies, ...), caches, VM images and bundled binaries are all
+sent, because backing up too much is preferred to missing something. Its
+symlinks are treated like any other source's (see "Symlinks" below).
+
+The copies hold login tokens, and modes are preserved, so privacy on the server
+relies on each claude-sessions directory being 0700. Cookies may be encrypted
+with a login-keyring key, which is not backed up.
 
 Other profiles: Claude Code run with CLAUDE_CONFIG_DIR=~/.claude-<name> (a
 second account, an isolated experiment, an old config dir kept aside) keeps
@@ -49,16 +54,23 @@ Symlinks: a top-level directory symlink of a source is followed (sent from
 where it points). Any other symlink is copied as a link if it stays inside the
 directory being sent and is otherwise left out (--safe-links), because a link
 stored on the server in place of a directory makes rrsync refuse that name
-from then on. A link that is left out and whose target no job of this run
-sends is named in the warning file: its data is not in the backup.
+from then on. A link that is left out and that points at a file or directory
+no job of this run sends is named in the warning file: its data is not in the
+backup.
 
 Why no --delete: Claude Code's cleanupPeriodDays sweep deletes local
 transcripts; the whole point of this backup is that those deletions do NOT
-propagate. Transcripts are append-only, so a plain mirror is enough. (A file
-that shrinks or is rewritten locally does replace the server's copy: this is
-a mirror, not a version history.)
+propagate. Only one version of each file is kept, though. Transcripts are
+append-only, so that is enough for them; Desktop's databases, config and VM
+images are rewritten in place, may be caught mid-write, and a bad local copy
+replaces the good one on the next run.
 
-Staleness: every run rewrites ~/.local/state/claude-sessions-backup/warning,
+Restoring Desktop databases: because nothing is deleted, a -journal, -wal or
+-shm file the app has since removed can still be present and corrupt the newer
+database beside it. Work on a copy and compare timestamps before opening it.
+
+Staleness: every run, including one that fails or gets SIGTERM, rewrites
+~/.local/state/claude-sessions-backup/warning,
 which bash/include/claude-sessions-backup prints at shell start. It is empty
 while backups are fresh; it names this machine when its last full success is
 older than STALE_AFTER, and on big-storage it also names every other machine
@@ -66,7 +78,7 @@ whose .last-backup is that old. (From 2026-09-30 to 2026-11-18 every machine
 failed hourly and only the journal knew.) A run that cannot start (no rsync,
 no key, /backups not mounted, nothing to send) or that dies on an unexpected
 error counts as a failed run for this. A run that never gets as far as
-writing the file (killed, hung, timer disabled, lock held by a stuck run) is
+writing the file (SIGKILL, hung, timer disabled, lock held by a stuck run) is
 caught by the shell include itself, which looks at the age of last-success.
 
 Transient failures: a job whose rsync exits with a connection-level code
@@ -74,20 +86,20 @@ Transient failures: a job whose rsync exits with a connection-level code
 tunnel or resolver blip of a minute or two costs nothing. Once one job has
 used up its retries on such a failure the server is taken to be unreachable
 and the rest of the run is not attempted: dozens of jobs each sleeping through
-their own retries would outlast the unit's TimeoutStartSec, and a run killed
-by systemd records nothing.
+their own retries would keep a doomed run going for an hour or more, with the
+next run waiting behind it.
 
 Only one run at a time: a run started while another holds the lock (a manual
 run during the hourly one) exits at once without touching the state.
 """
 
-import contextlib
 import datetime
 import fcntl
 import fnmatch
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -114,53 +126,6 @@ LABELS = {
     "tim-yoga": "tim-yoga.welland.mithis.com",
 }
 
-# Top-level entries of ~/.config/Claude not worth (or not safe) to back up.
-# An exclude list rather than an include list so that new state the app starts
-# keeping is picked up without anyone noticing it is missing.
-DESKTOP_EXCLUDES = [
-    # Regenerable caches and crash/telemetry spool.
-    "/Cache",
-    "/Code Cache",
-    "/GPUCache",
-    "/GPUPersistentCache",
-    "/DawnGraphiteCache",
-    "/DawnWebGPUCache",
-    "/Shared Dictionary",
-    "/Dictionaries",
-    "/Crashpad",
-    "/sentry",
-    "/fcache",
-    "/blob_storage",
-    "/ca-bundle.pem",
-    "/DIPS*",
-    "/declarative_performance_observer.db*",
-    "/Singleton*",
-    # Bundled Claude Code CLI binaries, re-downloaded by the app.
-    "/claude-code",
-    # Login and browser session state: credentials, not history.
-    "/config.json",
-    "/Cookies*",
-    "/Local State",
-    "/Local Storage",
-    "/Session Storage",
-    "/IndexedDB",
-    "/WebStorage",
-    "/Partitions",
-    "/Network Persistent State",
-    "/TransportSecurity",
-    "/Trust Tokens*",
-    # Token store of Desktop's SSH-remote feature (empty until it is used).
-    "/ssh-remote-server-state.json",
-    # Standard Chromium credential/session stores this app version does not
-    # create yet; listed so a future Electron upgrade cannot start sending them.
-    "/Network",
-    "/Login Data*",
-    "/Web Data*",
-    "/Service Worker",
-    "/SharedStorage*",
-    "/Sessions",
-]
-
 # What is taken from a Claude Code config directory, ~/.claude or a profile.
 # todos/ is what older versions wrote and tasks/ what current ones do; a part
 # a machine does not have is skipped.
@@ -176,16 +141,20 @@ CONFIG_PARTS = (
 
 # (source, path under claude-sessions/, extra rsync filter options). Whether a
 # source is a directory or a file is decided when it is looked at; see
-# plan_jobs() for how each is sent. profile_sources() adds the other profiles.
+# plan_jobs() for how each is sent. Filters are for excluding top-level
+# entries (--exclude=/name); no source has one, by choice: an exclude that
+# turns out to have covered something valuable is found only when it is needed.
 # The order matters: a directory reachable from two sources goes to the first.
+# main() sends SOURCES, then the other profiles (profile_sources()), then
+# LAST_SOURCES.
 SOURCES = [
     *((f"~/.claude/{part}", part, []) for part in CONFIG_PARTS),
     ("~/.config/superpowers/conversation-archive", "conversation-archive", []),
-    (
-        "~/.config/Claude",
-        "claude-desktop",
-        [f"--exclude={p}" for p in DESKTOP_EXCLUDES],
-    ),
+]
+# Desktop stays last, after the profiles too: it is by far the largest, and
+# transcripts matter more.
+LAST_SOURCES = [
+    ("~/.config/Claude", "claude-desktop", []),
 ]
 
 # What a profile directory (~/.claude-<name>) is recognised by.
@@ -195,9 +164,16 @@ PROFILE_MARKERS = ("projects", "history.jsonl")
 # No name-based excludes (there used to be *.tmp and *.lock): they applied at
 # every depth and silently dropped a uv.lock or Cargo.lock in a scratch
 # workspace. A temporary file that vanishes mid-run is exit 24, which is fine.
+# --partial-dir rather than --partial: on an interrupted run, --partial
+# replaces the complete copy on the server with the truncated new one. Not
+# --inplace, for the same reason. An interrupted file may start again from the
+# beginning. --sparse: VM images are mostly holes (RSYNC_REMOTE_OPTS is what
+# keeps the holes off the wire). Entries named exactly .rsync-partial are not
+# sent.
 RSYNC_OPTS = [
     "-a",
-    "--partial",
+    "--sparse",
+    "--partial-dir=.rsync-partial",
     # Create missing parents of a nested destination (profiles/<name>/...).
     "--mkpath",
     # Leave out symlinks that point outside the directory being sent; see
@@ -208,10 +184,11 @@ RSYNC_OPTS = [
 ]
 # 24 = "some source files vanished": normal while sessions are being written.
 RSYNC_OK = (0, 24)
-# Added for transfers over ssh only. Transcripts are JSON text and compress
-# several-fold, and desktop reaches big-storage over a ~1 MB/s cross-site link
-# (2026-11-22: 100 MB took most of two minutes).
-RSYNC_REMOTE_OPTS = ["--compress"]
+# Added for transfers over ssh only: compression. Transcripts are JSON text and
+# compress several-fold, desktop reaches big-storage over a ~1 MB/s cross-site
+# link (2026-11-22: 100 MB took most of two minutes), and without it the holes
+# in Desktop's VM images cross the wire as zeros.
+RSYNC_REMOTE_OPTS = ["-z"]
 # Exit codes of a transfer that never got going, as opposed to one that ran and
 # hit a file problem: ssh could not resolve, connect or authenticate (255), the
 # stream broke (12) or an I/O timeout hit (30). Between the sites these are what
@@ -337,9 +314,10 @@ def profile_sources(home: str) -> list:
 def outside_links(root: str, skip_top=()):
     """Symlinks below root that --safe-links will leave out: (path, target).
 
-    That is every link to something that exists outside root. Dangling links
-    are not listed (there is nothing to lose), nor are top-level entries named
-    in skip_top, which the caller deals with itself.
+    That is every link to a file or directory outside root. Dangling links are
+    not listed, nor are links to anything else (Claude Desktop's SingletonSocket
+    points at a socket in /tmp): there is nothing to lose. Nor are top-level
+    entries named in skip_top, which the caller deals with itself.
     """
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -348,7 +326,9 @@ def outside_links(root: str, skip_top=()):
             filenames = [f for f in filenames if f not in skip_top]
         for name in [*dirnames, *filenames]:
             path = os.path.join(dirpath, name)
-            if not os.path.islink(path) or not os.path.exists(path):
+            if not os.path.islink(path):
+                continue
+            if not (os.path.isfile(path) or os.path.isdir(path)):
                 continue
             target = os.path.realpath(path)
             if not within(target, root):
@@ -627,13 +607,15 @@ def finish(failures: int, now: datetime.datetime, extra_warnings) -> int:
 
 
 def cannot_start(reason: str) -> int:
-    """A run that could not begin is a failed run: it must age into a warning too."""
+    """Refuse to run: 2, which run() records as a failed run.
+
+    A run that could not begin must age into a warning like any other failure.
+    """
     print(reason, file=sys.stderr)
-    finish(1, datetime.datetime.now(datetime.UTC), [])
     return 2
 
 
-def run() -> int:
+def main() -> int:
     if shutil.which("rsync") is None:
         return cannot_start("rsync not installed")
     label = machine_label()
@@ -646,7 +628,8 @@ def run() -> int:
                 f"/backups is not mounted (or {BACKUP_ROOT} is missing); refusing to back up"
             )
         dest_root = BACKUP_ROOT / label / "claude-sessions"
-        dest_root.mkdir(parents=True, exist_ok=True)
+        dest_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest_root.chmod(0o700)
         dest_prefix = f"{dest_root}/"
         rsync_base = ["rsync", *RSYNC_OPTS]
     else:
@@ -658,7 +641,8 @@ def run() -> int:
         dest_prefix = f"tim@{BACKUP_HOST}:"
         rsync_base = ["rsync", *RSYNC_OPTS, *RSYNC_REMOTE_OPTS, "-e", SSH]
 
-    sources = [*SOURCES, *profile_sources(os.path.expanduser("~"))]
+    home = os.path.expanduser("~")
+    sources = [*SOURCES, *profile_sources(home), *LAST_SOURCES]
     problems = []
     jobs = plan_jobs(sources, dest_prefix, problems)
     todo = [j for j in jobs if j[2] is not None]
@@ -666,7 +650,7 @@ def run() -> int:
         # A wrong HOME, or a machine Claude Code has never run on: an empty run
         # must not stamp the backup as current.
         return cannot_start(
-            f"nothing to back up: none of the sources exist under {os.path.expanduser('~')}"
+            f"nothing to back up: none of the sources exist under {home}"
         )
 
     print(
@@ -717,7 +701,9 @@ def run() -> int:
         elif local:
             (dest_root / ".last-backup").write_text(stamp)
         else:
-            with tempfile.TemporaryDirectory() as td:
+            # In STATE_DIR, not /tmp: the marker's temporary copy stays private.
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=STATE_DIR) as td:
                 marker = pathlib.Path(td) / ".last-backup"
                 marker.write_text(stamp)
                 r = run_rsync("marker", [*rsync_base, str(marker), f"{dest_prefix}./"])
@@ -734,15 +720,48 @@ def run() -> int:
     return code
 
 
-def main() -> int:
-    """run(), with anything unexpected turned into a recorded failed run."""
+def other_machine_warnings() -> list:
+    """What the warning file now says about anything but this machine's age.
+
+    On big-storage that is the other machines; everywhere, symlinks left out.
+    """
     try:
-        return run()
+        lines = (STATE_DIR / "warning").read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    texts = [ln.removeprefix("claude-sessions-backup: ") for ln in lines]
+    return [t for t in texts if not t.startswith("this machine ")]
+
+
+def run() -> int:
+    """main(), recording a failure however it ends (refusal, crash, SIGTERM).
+
+    Anything unexpected is printed with its traceback and gives exit status 3.
+    What the warning file says about other machines (and about symlinks left
+    out) is kept: a run that never got to look cannot know they are fine.
+    """
+
+    def terminated(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminated)
+    recorded = False
+    try:
+        code = main()
+        # 2 is a refusal before anything was sent; otherwise main() recorded it.
+        recorded = code != 2
+        return code
     except Exception:  # noqa: BLE001 - whatever it is, it must not pass silently
         traceback.print_exc()
-        with contextlib.suppress(Exception):
-            finish(1, datetime.datetime.now(datetime.UTC), [])
         return 3
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if not recorded:
+            # Failing to record must not replace the exit status of the run.
+            try:
+                finish(1, datetime.datetime.now(datetime.UTC), other_machine_warnings())
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
 
 
 if __name__ == "__main__":
@@ -754,6 +773,6 @@ if __name__ == "__main__":
         print("claude-sessions-backup: another run is in progress; not starting")
         sys.exit(0)
     started = time.monotonic()
-    code = main()
+    code = run()
     print(f"  took {time.monotonic() - started:.0f}s")
     sys.exit(code)
