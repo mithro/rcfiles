@@ -38,7 +38,10 @@ def user_plugins(claude):
 
 def main():
     claude = CLAUDE_CLI
-    if subprocess.run([claude, "--where"], capture_output=True).returncode != 0:
+    if (
+        subprocess.run([claude, "--where"], check=False, capture_output=True).returncode
+        != 0
+    ):
         print("claude-plugins-update: claude not installed, skipping")
         return 0
     failed = []
