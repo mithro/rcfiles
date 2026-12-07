@@ -13,6 +13,7 @@ are factored out so they can be checked without a real stdin or exec.
 import importlib.util
 import io
 import os
+import tempfile
 from importlib.machinery import SourceFileLoader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -154,9 +155,59 @@ def test_main_skip_does_not_exec():
     assert run_main("skip", FAKE_SID) is None, "skip must not exec claude"
 
 
+def with_claude_profile(path, fn):
+    saved = cr.CLAUDE_PROFILE
+    cr.CLAUDE_PROFILE = path
+    try:
+        return fn()
+    finally:
+        cr.CLAUDE_PROFILE = saved
+
+
 def test_main_resume_execs_claude_resume():
-    call = run_main("resume", FAKE_SID)
+    call = with_claude_profile(
+        "/nonexistent/claude-profile", lambda: run_main("resume", FAKE_SID)
+    )
     assert call == ("claude", ["claude", "--resume", FAKE_SID]), f"got {call!r}"
+
+
+def test_main_resume_goes_through_claude_profile():
+    # /bin/sh stands in for an installed claude-profile: it is executable.
+    call = with_claude_profile("/bin/sh", lambda: run_main("resume", FAKE_SID))
+    assert call == ("/bin/sh", ["/bin/sh", "run", "--", "--resume", FAKE_SID]), (
+        f"got {call!r}"
+    )
+
+
+def test_no_sid_opens_claude_profiles_picker():
+    assert with_claude_profile("/bin/sh", lambda: cr.launch_argv("")) == ["/bin/sh"]
+    assert with_claude_profile("/nonexistent/x", lambda: cr.launch_argv("")) == [
+        "claude"
+    ]
+
+
+def test_transcript_found_in_any_profile():
+    root = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tmp"
+    )
+    os.makedirs(root, exist_ok=True)
+    saved = cr.PROJECT_GLOBS
+    with tempfile.TemporaryDirectory(dir=root, prefix="test_claude_resume_") as home:
+        path = os.path.join(
+            home, ".claude-work", "projects", "-some-dir", FAKE_SID + ".jsonl"
+        )
+        os.makedirs(os.path.dirname(path))
+        open(path, "w").close()
+        os.makedirs(os.path.join(home, ".claude", "projects"))
+        cr.PROJECT_GLOBS = [
+            os.path.join(home, ".claude", "projects"),
+            os.path.join(home, ".claude-*", "projects"),
+        ]
+        try:
+            assert cr.find_transcript(FAKE_SID) == path, cr.find_transcript(FAKE_SID)
+            assert cr.find_transcript("11111111-0000-0000-0000-000000000000") is None
+        finally:
+            cr.PROJECT_GLOBS = saved
 
 
 def main():
@@ -171,6 +222,15 @@ def main():
         ("no_sid_announces_picker", test_no_sid_announces_picker),
         ("main_skip_does_not_exec", test_main_skip_does_not_exec),
         ("main_resume_execs_claude_resume", test_main_resume_execs_claude_resume),
+        (
+            "main_resume_goes_through_claude_profile",
+            test_main_resume_goes_through_claude_profile,
+        ),
+        (
+            "no_sid_opens_claude_profiles_picker",
+            test_no_sid_opens_claude_profiles_picker,
+        ),
+        ("transcript_found_in_any_profile", test_transcript_found_in_any_profile),
     ]
     ok = all(case(n, f) for n, f in cases)
     print("PASS" if ok else "FAILED")
