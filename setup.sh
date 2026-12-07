@@ -698,7 +698,7 @@ function playwright_stealth_mcp {
 		return 0
 	fi
 	if [ ! -x ~/.local/share/playwright-mcp/node_modules/.bin/playwright-mcp ] ||
-		! command -v claude > /dev/null; then
+		! type -P claude > /dev/null; then
 		echo "playwright_stealth_mcp: playwright_mcp not installed, skipping" >&2
 		return 0
 	fi
@@ -786,10 +786,10 @@ function claude_mcp_http {
 		return 0
 	fi
 	if [ -n "$entry" ]; then
-		claude mcp remove --scope user "$name" ||
+		command claude mcp remove --scope user "$name" ||
 			echo "claude_mcp_http: removing old $name failed" >&2
 	fi
-	claude mcp add --scope user --transport http "$name" "$url" ||
+	command claude mcp add --scope user --transport http "$name" "$url" ||
 		echo "claude_mcp_http: adding $name -> $url failed" >&2
 }
 
