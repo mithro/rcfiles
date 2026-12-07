@@ -77,6 +77,7 @@ def main():
             and config["account"] == project["account"]
             and all(
                 plugin.split("@")[1] in config["settings"]["extraKnownMarketplaces"]
+                or plugin in config["settings"]["enabledPlugins"]
                 for plugin in config["plugins"]
             ),
             config,

@@ -7,14 +7,24 @@ relaunching Claude blindly, it shows *which* conversation this pane was and
 waits for you to confirm — so restoring N panes doesn't stampede N Claude
 processes (and their Playwright MCPs) at once on a box that has OOM'd before.
 
-    Enter    resume this session   (exec `claude --resume <id>`)
+    Enter    resume this session   (exec `claude --resume <id>`, through
+             claude-profile when it is installed)
     Ctrl-C   skip — leave a shell in this pane
 
 With no id (or an unrecognised one) it falls back to a plain `claude`.
 
+A session may live in any claude-profile profile (~/.claude-NAME), and may
+have been moved between them since the pane was saved, so the transcript is
+looked for in every profile, and the resume goes through
+`claude-profile run -- --resume <id>`, which starts it in the profile that
+owns it. claude-profile is called by its path: a restored pane can have a
+PATH from before `claude` became claude-profile's launcher, and Claude Code's
+own `claude` would look in ~/.claude alone.
+
 stdlib only + `#!/usr/bin/env python3` on purpose: this runs at a tmux prompt
 during restore, so it must start instantly with no `uv`/venv/network in play.
 """
+
 import glob
 import json
 import os
@@ -22,8 +32,15 @@ import re
 import sys
 
 HOME = os.path.expanduser("~")
-PROJECTS = os.path.join(HOME, ".claude", "projects")
-UUID_RE = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+# ~/.claude and every profile directory beside it.
+PROJECT_GLOBS = [
+    os.path.join(HOME, ".claude", "projects"),
+    os.path.join(HOME, ".claude-*", "projects"),
+]
+CLAUDE_PROFILE = "/usr/bin/claude-profile"
+UUID_RE = re.compile(
+    r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+)
 
 
 def munge(path):
@@ -32,18 +49,38 @@ def munge(path):
 
 
 def find_transcript(sid):
-    """~/.claude/projects/<munged-cwd>/<sid>.jsonl — found by glob so we don't
-    have to know which (possibly worktree) directory the session launched in."""
-    hits = glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl"))
-    return hits[0] if hits else None
+    """<profile dir>/projects/<munged-cwd>/<sid>.jsonl — found by glob so we
+    don't have to know which profile holds the session, nor which (possibly
+    worktree) directory it launched in."""
+    for projects in PROJECT_GLOBS:
+        hits = glob.glob(os.path.join(projects, "*", sid + ".jsonl"))
+        if hits:
+            return hits[0]
+    return None
+
+
+def launch_argv(sid):
+    """What to exec: through claude-profile when installed, else plain claude."""
+    args = ["--resume", sid] if sid else []
+    if os.access(CLAUDE_PROFILE, os.X_OK):
+        # With no session to name, bare claude-profile: its profile picker.
+        return [CLAUDE_PROFILE, "run", "--", *args] if sid else [CLAUDE_PROFILE]
+    return ["claude", *args]
 
 
 def read_meta(path):
     """Pull a short human label + the original launch cwd out of a transcript."""
     # launch_cwd = first cwd (its munge == the project folder; the dir to resume
     # from). work_cwd = last cwd (often a worktree where the work happened).
-    meta = {"summary": None, "title": None, "first_user": None,
-            "launch_cwd": None, "work_cwd": None, "branch": None, "last_ts": None}
+    meta = {
+        "summary": None,
+        "title": None,
+        "first_user": None,
+        "launch_cwd": None,
+        "work_cwd": None,
+        "branch": None,
+        "last_ts": None,
+    }
     try:
         with open(path) as fh:
             for line in fh:
@@ -85,8 +122,12 @@ def read_meta(path):
 
 def label(meta):
     """Best one-line description: title > rolling summary > first user prompt."""
-    text = meta.get("title") or meta.get("summary") or meta.get("first_user") \
+    text = (
+        meta.get("title")
+        or meta.get("summary")
+        or meta.get("first_user")
         or "(no summary found)"
+    )
     text = " ".join(text.split())
     return text[:200] + ("…" if len(text) > 200 else "")
 
@@ -96,9 +137,9 @@ def shorten_home(p):
 
 
 def render(sid, meta, tty):
-    b = "\033[1m" if tty else ""      # bold
-    d = "\033[2m" if tty else ""      # dim
-    c = "\033[36m" if tty else ""     # cyan
+    b = "\033[1m" if tty else ""  # bold
+    d = "\033[2m" if tty else ""  # dim
+    c = "\033[36m" if tty else ""  # cyan
     r = "\033[0m" if tty else ""
     out = sys.stdout
     if not sid:
@@ -175,10 +216,10 @@ def main():
     if sid and UUID_RE.match(sid):
         transcript = find_transcript(sid)
         meta = read_meta(transcript) if transcript else None
-        argv = ["claude", "--resume", sid]
     else:
         # no id, or junk that isn't a uuid -> plain claude (resume picker)
-        sid, transcript, meta, argv = "", None, None, ["claude"]
+        sid, transcript, meta = "", None, None
+    argv = launch_argv(sid)
 
     tty = sys.stdout.isatty()
     render(sid, meta, tty)
@@ -190,9 +231,9 @@ def main():
         maybe_chdir(meta, transcript)
 
     try:
-        os.execvp("claude", argv)
+        os.execvp(argv[0], argv)
     except FileNotFoundError:
-        sys.stderr.write("claude-resume: `claude` not found on PATH\n")
+        sys.stderr.write(f"claude-resume: `{argv[0]}` not found\n")
         sys.exit(127)
 
 
