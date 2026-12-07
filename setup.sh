@@ -662,6 +662,14 @@ function claude_profile {
 		return 0
 	fi
 
+	# The shared part of config.json: the accounts and the work-type configs
+	# (code, infra, docs, minimal). Keeps what the host and claude-profile
+	# wrote there. The configs link each profile's rules to ~/.claude/rules
+	# (a host's own instructions), which therefore has to exist.
+	mkdir -p ~/.claude/rules
+	"$RCFILES/bin/claude-profile-config.py" --apply ||
+		echo "claude_profile: config.json not updated; see the message above" >&2
+
 	# Per-user files: slice units, the temp directory's cleanup rule. Run
 	# again on every setup, as the README says to after adding a profile.
 	XDG_RUNTIME_DIR="/run/user/$(id -u)" claude-profile setup install ||
