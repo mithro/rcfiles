@@ -681,7 +681,7 @@ function playwright_mcp {
 	# Point Claude Code at the shared server, and turn off the per-session
 	# plugin it replaces (harmless if that plugin was never installed).
 	claude_mcp_http playwright http://127.0.0.1:26271/mcp
-	command claude plugin disable playwright@claude-plugins-official || true
+	claude_plugin_disable playwright@claude-plugins-official
 }
 
 function playwright_stealth_mcp {
@@ -768,17 +768,54 @@ function mcp_socket_units {
 	echo "$fingerprint" > "$stamp"
 }
 
+function claude_config_dirs {
+	# Every Claude Code config directory on this host, one per line: "" for
+	# the default (~/.claude, whose user-scope MCP servers live in
+	# ~/.claude.json), then each claude-profile profile (~/.claude-NAME, run
+	# with CLAUDE_CONFIG_DIR, its MCP servers in ~/.claude-NAME/.claude.json).
+	# User-scope MCP servers and plugin switches are per directory, so a
+	# change made only in the default never reaches sessions in a profile
+	# (seen on x1c-work, 2026-12-07: 38 of 41 sessions were in a profile).
+	local dir
+	echo ""
+	for dir in ~/.claude-*/; do
+		dir=${dir%/}
+		# A profile is a directory Claude Code has written its .claude.json
+		# into; skip anything else (and links, which share another's files).
+		if [ ! -L "$dir" ] && [ -f "$dir/.claude.json" ] && [ ! -L "$dir/.claude.json" ]; then
+			echo "$dir"
+		fi
+	done
+}
+
 function claude_mcp_http {
 	# claude_mcp_http NAME URL: register a user-scope HTTP MCP server with
-	# Claude Code, or re-point an existing NAME (of any transport) at URL. A
-	# bare `claude mcp get || add` would leave old URLs behind forever.
-	# Never fails: ~/.claude.json is rewritten constantly by running sessions,
+	# Claude Code, or re-point an existing NAME (of any transport) at URL, in
+	# every config directory (claude_config_dirs). A bare
+	# `claude mcp get || add` would leave old URLs behind forever.
+	# Never fails: .claude.json is rewritten constantly by running sessions,
 	# and a torn read must not abort the rest of setup.sh (set -e).
-	local name=$1 url=$2 entry=""
-	if [ -f ~/.claude.json ]; then
+	local name=$1 url=$2 dir
+	while IFS= read -r dir; do
+		claude_mcp_http_in "$dir" "$name" "$url"
+	done < <(claude_config_dirs)
+}
+
+function claude_mcp_http_in {
+	# claude_mcp_http_in DIR NAME URL: claude_mcp_http for one config
+	# directory ("" is the default).
+	local dir=$1 name=$2 url=$3 entry="" json label
+	if [ -n "$dir" ]; then
+		json=$dir/.claude.json
+		label=$dir
+	else
+		json=~/.claude.json
+		label="default profile"
+	fi
+	if [ -f "$json" ]; then
 		if ! entry=$(jq -r --arg n "$name" \
-			'.mcpServers[$n] // empty | "\(.type // "")\t\(.url // "")"' ~/.claude.json); then
-			echo "claude_mcp_http: cannot read ~/.claude.json; $name not checked" >&2
+			'.mcpServers[$n] // empty | "\(.type // "")\t\(.url // "")"' "$json"); then
+			echo "claude_mcp_http: cannot read $json; $name not checked" >&2
 			return 0
 		fi
 	fi
@@ -786,11 +823,32 @@ function claude_mcp_http {
 		return 0
 	fi
 	if [ -n "$entry" ]; then
-		command claude mcp remove --scope user "$name" ||
-			echo "claude_mcp_http: removing old $name failed" >&2
+		claude_in "$dir" mcp remove --scope user "$name" ||
+			echo "claude_mcp_http: removing old $name ($label) failed" >&2
 	fi
-	command claude mcp add --scope user --transport http "$name" "$url" ||
-		echo "claude_mcp_http: adding $name -> $url failed" >&2
+	claude_in "$dir" mcp add --scope user --transport http "$name" "$url" ||
+		echo "claude_mcp_http: adding $name -> $url ($label) failed" >&2
+}
+
+function claude_plugin_disable {
+	# claude_plugin_disable PLUGIN: switch PLUGIN off in every config
+	# directory (claude_config_dirs). Harmless where it is not installed.
+	local plugin=$1 dir
+	while IFS= read -r dir; do
+		claude_in "$dir" plugin disable "$plugin" > /dev/null || true
+	done < <(claude_config_dirs)
+}
+
+function claude_in {
+	# claude_in DIR ARGS...: run the Claude Code CLI (not this script's
+	# `claude` function) against config directory DIR ("" is the default).
+	local dir=$1
+	shift
+	if [ -n "$dir" ]; then
+		CLAUDE_CONFIG_DIR=$dir command claude "$@"
+	else
+		command claude "$@"
+	fi
 }
 
 function tmux_persistence {
