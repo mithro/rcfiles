@@ -666,7 +666,7 @@ function claude_profile {
 	fi
 
 	# The shared part of config.json: the accounts and the work-type configs
-	# (code, infra, docs, minimal; fpgas-online). Keeps what the host and claude-profile
+	# (code, infra, docs, minimal; wafer-space, fpgas-online). Keeps what the host and claude-profile
 	# wrote there. The configs link each profile's rules to ~/.claude/rules
 	# (a host's own instructions), which therefore has to exist.
 	mkdir -p ~/.claude/rules
