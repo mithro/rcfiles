@@ -101,7 +101,7 @@ When you run `./setup.sh`, it:
 5. Installs required packages (ascii, bpython, curl, git, htop, ipython3, mosh, tmux, zsh, gitk)
 6. Sets up SSH keys (from private repository or generates local keys)
 7. Downloads `authorized_keys` from `github.com/mithro.keys` (servers only)
-8. Clones and links `~/.claude` configuration
+8. Clones dot-claude and links its configuration into `~/.claude`
 9. Links utility scripts to `~/bin/`
 
 ## Key Features by Component

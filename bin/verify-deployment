@@ -148,9 +148,20 @@ class Checker:
 
     def check_claude(self):
         print('=== claude ===')
-        claude_dir = os.path.join(HOME, '.claude')
-        expected = os.path.join(HOME, 'github', 'mithro', 'dot-claude')
-        self._check_symlink('~/.claude', expected, claude_dir, display_name='~/.claude')
+        # ~/.claude is a real directory; dot-claude's install.py links the
+        # configuration files into it and knows which ones. Ask it.
+        installer = os.path.join(HOME, 'github', 'mithro', 'dot-claude', 'install.py')
+        if not os.path.isfile(installer):
+            self.issue(f'{installer} missing (dot-claude not cloned, or out of date)')
+        else:
+            result = subprocess.run(
+                [installer, '--check'], capture_output=True, text=True)
+            if result.returncode == 0:
+                self.ok('~/.claude configuration is linked to dot-claude')
+            else:
+                for line in (result.stdout + result.stderr).splitlines():
+                    if line.strip():
+                        self.issue(f'~/.claude: {line.strip()}')
         print()
 
     # ----- misc -----
