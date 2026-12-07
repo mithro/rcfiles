@@ -14,7 +14,7 @@
 [bugzilla]
 	username = mithro@mithis.com
 [push]
-	default = matching
+	default = simple
 [rerere]
 	enabled = true
 [rietveld]
@@ -47,9 +47,9 @@
 	smudge = git-lfs smudge -- %f
 	process = git-lfs filter-process
 	required = true
-[credential "https://github.com"]
-	helper = 
-	helper = !/usr/bin/gh auth git-credential
-[credential "https://gist.github.com"]
-	helper = 
-	helper = !/usr/bin/gh auth git-credential
+[lfs]
+	concurrenttransfers = 3
+[lfs "customtransfer.xet"]
+	path = git-xet
+	args = transfer
+	concurrent = true

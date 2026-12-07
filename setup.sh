@@ -219,6 +219,17 @@ function ssh {
 				cat $RCFILES/ssh/authorized_keys >> ~/.ssh/authorized_keys.tmp
 			fi
 
+			# Append this host's own keys (ssh/authorized_keys.<short-hostname>).
+			# The file is rebuilt from scratch on every run, so a key that only
+			# one server should accept has to live here: the
+			# claude-sessions-backup keys were added to big-storage by hand,
+			# and the 2026-10-08 setup run silently removed all of them.
+			HOST_KEYS="$RCFILES/ssh/authorized_keys.$(hostname -s)"
+			if [ -f "$HOST_KEYS" ]; then
+				echo "Appending $(basename "$HOST_KEYS")"
+				cat "$HOST_KEYS" >> ~/.ssh/authorized_keys.tmp
+			fi
+
 			# Move to final location
 			mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys
 			chmod 600 ~/.ssh/authorized_keys
@@ -461,9 +472,16 @@ function ssh_agent_mux {
 		return 0
 	fi
 
-	echo "Installing ssh-agent-mux from repo cache..."
-	cp "$CACHED_BIN" ~/bin/ssh-agent-mux
-	chmod 755 ~/bin/ssh-agent-mux
+	# On a server the mux is normally RUNNING from ~/bin/ssh-agent-mux, and cp
+	# onto a running executable fails "Text file busy" -- aborting setup.sh
+	# (set -e) on every rerun. install(1) unlinks the busy file and creates a
+	# fresh one instead; the running mux keeps its old inode until restarted.
+	if cmp -s "$CACHED_BIN" ~/bin/ssh-agent-mux; then
+		echo "ssh-agent-mux already up to date"
+	else
+		echo "Installing ssh-agent-mux from repo cache..."
+		install -m 755 "$CACHED_BIN" ~/bin/ssh-agent-mux
+	fi
 
 	# Set up config symlink
 	mkdir -p ~/.config/ssh-agent-mux
@@ -487,8 +505,10 @@ function ssh_agent_mux {
 	XDG_RUNTIME_DIR="/run/user/$(id -u)" ~/bin/ssh-agent-mux --install-service \
 		|| echo "Warning: ssh-agent-mux --install-service failed" >&2
 
-	# Install drop-in override (symlink directory so updates come from repo)
-	ln -sf "$RCFILES/ssh/systemd/ross-williams-ssh-agent-mux.service.d" \
+	# Install drop-in override (symlink directory so updates come from repo).
+	# -n: on a rerun the link already exists and points at a directory; plain
+	# -sf would follow it and drop a stray self-link INSIDE the repo dir.
+	ln -sfn "$RCFILES/ssh/systemd/ross-williams-ssh-agent-mux.service.d" \
 		~/.config/systemd/user/ross-williams-ssh-agent-mux.service.d
 
 	# Reload and enable the mux service (ssh-agent.service is enabled by ssh_agent).
@@ -555,13 +575,16 @@ function claude {
 		git clone git@github.com:mithro/dot-claude.git "$DOT_CLAUDE_DIR"
 	fi
 
-	# Create ~/.claude symlink if it doesn't exist
-	if [ ! -e ~/.claude ]; then
-		echo "Creating ~/.claude symlink to $DOT_CLAUDE_DIR"
-		ln -s "$DOT_CLAUDE_DIR" ~/.claude
-	elif [ ! -L ~/.claude ]; then
-		echo "Warning: ~/.claude exists but is not a symlink"
-		echo "Please manually fix this before continuing."
+	# ~/.claude is a real directory that Claude Code fills with its own
+	# state. dot-claude's install.py links the few configuration files into
+	# it (settings.json, CLAUDE.md, the status line script) and never
+	# overwrites one that differs. Where ~/.claude is still the old symlink
+	# to the whole checkout it migrates, but refuses while claude is running;
+	# then exit every session and run it again from a plain shell.
+	if [ -x "$DOT_CLAUDE_DIR/install.py" ]; then
+		"$DOT_CLAUDE_DIR/install.py" --apply || echo "Warning: dot-claude install.py did not finish; see its output above" >&2
+	else
+		echo "Warning: $DOT_CLAUDE_DIR/install.py missing; update the dot-claude checkout" >&2
 	fi
 
 	# claude-notify-gnome provides the desktop notification hook referenced
@@ -576,6 +599,25 @@ function claude {
 	if [ $SERVER -ne 1 ] && [ -x "$NOTIFY_DIR/install_service.sh" ]; then
 		( cd "$NOTIFY_DIR" && ./install_service.sh ) || echo "Warning: claude-notify-gnome focus service not installed"
 	fi
+
+	# Machine-wide managed settings (cleanupPeriodDays), which every claude
+	# process loads, including Agent SDK ones run without user settings. Why:
+	# dot-claude/etc-claude-code/README.md. Never clobber a file that differs.
+	MANAGED_SRC="$DOT_CLAUDE_DIR/etc-claude-code/managed-settings.json"
+	MANAGED_DST=/etc/claude-code/managed-settings.json
+	if [ -f "$MANAGED_SRC" ]; then
+		if [ ! -e "$MANAGED_DST" ]; then
+			echo "Installing $MANAGED_DST"
+			sudo install -D -m 0644 "$MANAGED_SRC" "$MANAGED_DST"
+		elif ! cmp -s "$MANAGED_SRC" "$MANAGED_DST"; then
+			echo "Warning: $MANAGED_DST differs from $MANAGED_SRC; not overwriting:" >&2
+			diff -u "$MANAGED_DST" "$MANAGED_SRC" >&2 || true
+		fi
+	fi
+
+	# Plugins never update themselves; a stale one is how transcripts were
+	# lost in 2026. Refresh all marketplaces and update every user plugin.
+	"$RCFILES/bin/claude-plugins-update.py" || echo "Warning: some Claude plugins did not update"
 }
 
 function claude_teleport {
@@ -587,12 +629,19 @@ function claude_teleport {
 	# Add the go-claude-teleport apt repository. It is a flat, per-suite repo
 	# of a single static binary; that binary is suite-independent, so the
 	# trixie suite is used on every machine (Debian and Ubuntu alike).
-	sudo install -d -m0755 /etc/apt/keyrings
-	curl -fsSL https://mith.ro/go-claude-teleport/go-claude-teleport.gpg \
-		| sudo tee /etc/apt/keyrings/go-claude-teleport.gpg > /dev/null
-	sudo chmod go+r /etc/apt/keyrings/go-claude-teleport.gpg
-	echo "deb [signed-by=/etc/apt/keyrings/go-claude-teleport.gpg] https://mith.ro/go-claude-teleport/trixie/ ./" \
-		| sudo tee /etc/apt/sources.list.d/go-claude-teleport.list > /dev/null
+	#
+	# Hosts that already carry the repo as an ansible-rendered .sources
+	# (through the apt proxy) must not get a direct mith.ro .list beside it:
+	# that fails the apt_sources role's proxy-bypass assert (same guard as
+	# tmux_saver below).
+	if ! grep -qs 'go-claude-teleport' /etc/apt/sources.list.d/*.sources; then
+		sudo install -d -m0755 /etc/apt/keyrings
+		curl -fsSL https://mith.ro/go-claude-teleport/go-claude-teleport.gpg \
+			| sudo tee /etc/apt/keyrings/go-claude-teleport.gpg > /dev/null
+		sudo chmod go+r /etc/apt/keyrings/go-claude-teleport.gpg
+		echo "deb [signed-by=/etc/apt/keyrings/go-claude-teleport.gpg] https://mith.ro/go-claude-teleport/trixie/ ./" \
+			| sudo tee /etc/apt/sources.list.d/go-claude-teleport.list > /dev/null
+	fi
 
 	# Update and install (apt-get install upgrades to the newest published).
 	sudo apt-get update
@@ -606,7 +655,10 @@ function playwright_mcp {
 	# host (systemd/user/playwright-mcp.*) instead of the official plugin's
 	# per-session `npx @playwright/mcp@latest` (13 idle copies seen on ten64,
 	# 2026-09-27). Socket-activated on 127.0.0.1:26271; see the unit comments.
-	if ! command -v claude > /dev/null || ! command -v npm > /dev/null; then
+	# NB: this script defines a `claude` FUNCTION (the dot-claude step), which
+	# shadows the CLI: `command -v claude` would find the function, so look on
+	# PATH with `type -P`, and run the CLI below as `command claude`.
+	if ! type -P claude > /dev/null || ! command -v npm > /dev/null; then
 		echo "playwright_mcp: claude or npm not installed, skipping" >&2
 		return 0
 	fi
@@ -629,7 +681,7 @@ function playwright_mcp {
 	# Point Claude Code at the shared server, and turn off the per-session
 	# plugin it replaces (harmless if that plugin was never installed).
 	claude_mcp_http playwright http://127.0.0.1:26271/mcp
-	claude plugin disable playwright@claude-plugins-official || true
+	command claude plugin disable playwright@claude-plugins-official || true
 }
 
 function playwright_stealth_mcp {
@@ -877,10 +929,15 @@ function claude_sessions_backup {
 	# Two host-specific pieces are NOT done here and must be set up once by
 	# hand on a new machine (they involve key material):
 	#   1. ssh-keygen -t ed25519 -N "" -f ~/.ssh/keys/claude-sessions-backup
-	#   2. on big-storage, append to ~/.ssh/authorized_keys:
-	#      restrict,command="/usr/bin/rrsync /backups/machines/<machine>/claude-sessions" <pubkey>
-	#      and mkdir -m700 that claude-sessions directory.
+	#   2. add the .pub to ssh/authorized_keys.big-storage (format and reasons
+	#      are in that file), re-run setup.sh on big-storage so it reaches
+	#      ~/.ssh/authorized_keys, and mkdir -m700
+	#      /backups/machines/<machine>/claude-sessions there.
 	# big-storage itself copies locally and needs neither.
+	#
+	# bash/include/claude-sessions-backup prints a warning at shell start when
+	# this machine (or, on big-storage, any machine) has gone 48h without a
+	# full backup.
 	mkdir -p ~/.config/systemd/user
 	ln -sf "$RCFILES/systemd/user/claude-sessions-backup.service" \
 		~/.config/systemd/user/claude-sessions-backup.service
