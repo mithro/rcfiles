@@ -1047,6 +1047,24 @@ function tmux_saver {
 	fi
 }
 
+function claude_remote_control {
+	# The always-on hosts. Links the Claude Code Remote Control unit
+	# (systemd/user/claude-remote-control@.service); it starts nothing.
+	# Four steps need a person and a terminal, once per host:
+	#   1. claude-profile new --account me@mith.ro --config minimal remote
+	#      (the login)
+	#   2. mkdir ~/claude-remote && cd ~/claude-remote && claude-remote
+	#      (theme, security notes, and trust for this empty directory), /exit
+	#   3. cd ~/claude-remote && CLAUDE_CONFIG_DIR=~/.claude-remote \
+	#        ~/.local/bin/claude remote-control --name NAME
+	#      answer y to "Enable Remote Control?", then Ctrl-C
+	#   4. systemctl --user enable --now claude-remote-control@NAME.service
+	# The unit stays down, without failing, until step 1 is done.
+	mkdir -p ~/.config/systemd/user
+	ln -sf "$RCFILES/systemd/user/claude-remote-control@.service" \
+		~/.config/systemd/user/claude-remote-control@.service
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload || true
+}
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage
 	# (~/.claude and every ~/.claude-* profile: projects, history.jsonl, todos,
@@ -1132,6 +1150,7 @@ tmux_pkg
 tmux_persistence
 tmux_saver
 claude_sessions_backup
+claude_remote_control
 
 if [ $SERVER -ne 1 ]; then
 	(
