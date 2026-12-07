@@ -12,9 +12,13 @@ has tried every plugin.
 """
 
 import json
-import shutil
+import os
 import subprocess
 import sys
+
+# Not `claude`: where claude-profile is set up that name is its launcher,
+# which cannot run without a terminal (see bin/claude-cli).
+CLAUDE_CLI = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-cli")
 
 
 def run(cmd):
@@ -33,8 +37,8 @@ def user_plugins(claude):
 
 
 def main():
-    claude = shutil.which("claude")
-    if claude is None:
+    claude = CLAUDE_CLI
+    if subprocess.run([claude, "--where"], capture_output=True).returncode != 0:
         print("claude-plugins-update: claude not installed, skipping")
         return 0
     failed = []
