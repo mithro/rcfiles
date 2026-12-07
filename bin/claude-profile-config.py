@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Write the shared part of claude-profile's config.json: accounts and configs.
+
+    claude-profile-config.py            show what would change
+    claude-profile-config.py --apply    write it
+
+Run by setup.sh's `claude_profile` step. ~/.config/claude-profile/config.json
+is written by claude-profile too (`profiles`, an account's colour) and holds
+what differs per host (`chromes`, `profiles`), so this script changes two
+keys only and keeps every other key as it finds it:
+
+- `accounts`: the three accounts and their colours, added where missing. An
+  account already there keeps its entry, colour included.
+- `configs`: one per kind of work. A profile made from one
+  (`claude-profile new --config code NAME`) loads only the plugins that kind
+  of work needs; `claude-profile doctor` says when a profile has drifted
+  from its config and `claude-profile apply NAME` brings it back. A config
+  of another name (one a host added for itself) is kept.
+
+Every config is `from: default`: the profile gets ~/.claude's settings.json,
+which is dot-claude's, with the plugins outside the config's set switched
+off. The sets are below. A plugin that settings.json switches on and no set
+names is an error, so a newly enabled plugin has to be placed on purpose
+rather than landing in every config, and so is a set naming a plugin that
+settings.json no longer switches on.
+
+Each config also links the profile's `rules` to ~/.claude/rules, where a
+host's own instructions live (rules/host.md), so they reach every profile.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+
+ACCOUNTS = [
+    {
+        "email": "me@mith.ro",
+        "color": {"light": "#1baf7a", "dark": "#00d787", "xterm": 42},
+    },
+    {
+        "email": "claude@mith.ro",
+        "color": {"light": "#eb6834", "dark": "#ff8700", "xterm": 208},
+    },
+    {
+        "email": "claude@wafer.space",
+        "color": {"light": "#2a78d6", "dark": "#00afff", "xterm": 39},
+    },
+]
+
+# In every config: the guard hooks, the conventions, the output style, and the
+# nested-chrome skill and hooks.
+EVERYWHERE = {
+    "hook-block-tmp-creation@mithro-personal",
+    "hook-block-stderr-to-null@mithro-personal",
+    "hook-safe-force-push@mithro-personal",
+    "hook-block-ssh-hash-hostnames@mithro-personal",
+    "hook-block-ssh-unsafe-options@mithro-personal",
+    "hook-block-inline-scripts@mithro-personal",
+    "hook-block-gitconfig-safe-directory@mithro-personal",
+    "hook-block-megacommits@mithro-personal",
+    "my-conventions@mithro-personal",
+    "nested-chrome@mithro-personal",
+    "explanatory-output-style@claude-plugins-official",
+}
+
+SETS = {
+    # Software development.
+    "code": {
+        "superpowers@claude-plugins-official",
+        "code-review@claude-plugins-official",
+        "feature-dev@claude-plugins-official",
+        "commit-commands@claude-plugins-official",
+        "code-simplifier@claude-plugins-official",
+        "claude-md-management@claude-plugins-official",
+        "github-repo-setup@mithro-personal",
+        "background-tasks@mithro-personal",
+        "episodic-memory@superpowers-marketplace",
+    },
+    # Network, hardware and sysadmin work.
+    "infra": {
+        "superpowers@claude-plugins-official",
+        "commit-commands@claude-plugins-official",
+        "netgear-switch@mithro-personal",
+        "background-tasks@mithro-personal",
+        "episodic-memory@superpowers-marketplace",
+    },
+    # Writing and Google Workspace.
+    "docs": {
+        "document-skills@anthropic-agent-skills",
+        "google-sheets@mithro-personal",
+        "writing-sourced-docs@mithro-personal",
+        "google-multi-account@anthropic-plugin-directory",
+        "google-drive-markdown@anthropic-plugin-directory",
+        "frontend-design@claude-plugins-official",
+        "episodic-memory@superpowers-marketplace",
+    },
+    # Coordinators, the always-on remote-control profile, quick questions.
+    "minimal": set(),
+}
+
+# Switched on in ~/.claude (the full set, for working on Claude Code itself)
+# and deliberately in none of the configs.
+DEFAULT_ONLY = {
+    "hookify@claude-plugins-official",
+    "claude-code-setup@claude-plugins-official",
+    "superpowers-developing-for-claude-code@superpowers-marketplace",
+    "superpowers-lab@superpowers-marketplace",
+}
+
+
+class Misplaced(Exception):
+    """settings.json and the sets above disagree about a plugin."""
+
+
+def build_configs(enabled_plugins):
+    """The `configs` value for the plugins settings.json switches on."""
+    enabled = sorted(name for name, on in enabled_plugins.items() if on)
+    known = EVERYWHERE | DEFAULT_ONLY | set().union(*SETS.values())
+    unplaced = [name for name in enabled if name not in known]
+    if unplaced:
+        raise Misplaced(
+            "switched on in settings.json but in no set of "
+            "claude-profile-config.py (add each to EVERYWHERE, a config's "
+            "set, or DEFAULT_ONLY): " + ", ".join(unplaced)
+        )
+    gone = sorted(known - set(enabled))
+    if gone:
+        raise Misplaced(
+            "named in claude-profile-config.py but not switched on in "
+            "settings.json (remove each from the sets): " + ", ".join(gone)
+        )
+    configs = {}
+    for name, extra in SETS.items():
+        keep = EVERYWHERE | extra
+        configs[name] = {
+            "from": "default",
+            "settings": {
+                "enabledPlugins": {plugin: plugin in keep for plugin in enabled}
+            },
+            "links": {"rules": "~/.claude/rules"},
+        }
+    return configs
+
+
+def merged(config, configs):
+    """`config` with the shared accounts and configs; every other key kept."""
+    result = dict(config)
+    accounts = list(config.get("accounts", []))
+    have = {entry["email"] if isinstance(entry, dict) else entry for entry in accounts}
+    accounts.extend(entry for entry in ACCOUNTS if entry["email"] not in have)
+    result["accounts"] = accounts
+    result["configs"] = {**config.get("configs", {}), **configs}
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--apply", action="store_true", help="write the file")
+    home = pathlib.Path.home()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    config_home = pathlib.Path(xdg) if os.path.isabs(xdg) else home / ".config"
+    parser.add_argument(
+        "--config",
+        type=pathlib.Path,
+        default=config_home / "claude-profile" / "config.json",
+        help="claude-profile's config.json (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--settings",
+        type=pathlib.Path,
+        default=home / ".claude" / "settings.json",
+        help="the settings.json the configs are made from (default: %(default)s)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        settings = json.loads(args.settings.read_text())
+        config = json.loads(args.config.read_text()) if args.config.exists() else {}
+        configs = build_configs(settings.get("enabledPlugins", {}))
+    except (OSError, ValueError, Misplaced) as exc:
+        print(f"claude-profile-config: {exc}", file=sys.stderr)
+        return 1
+
+    new = merged(config, configs)
+    if new == config:
+        print(f"claude-profile-config: {args.config} is up to date")
+        return 0
+    for key in ("accounts", "configs"):
+        if new.get(key) != config.get(key):
+            print(f"claude-profile-config: {key} differ in {args.config}")
+    if not args.apply:
+        print("claude-profile-config: nothing was written; run again with --apply")
+        return 0
+    args.config.parent.mkdir(parents=True, exist_ok=True)
+    # Beside the file, then renamed over it: a reader never sees half a file.
+    tmp = args.config.with_name(args.config.name + ".new")
+    tmp.write_text(json.dumps(new, indent=2) + "\n")
+    os.replace(tmp, args.config)
+    print(f"claude-profile-config: wrote {args.config}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
