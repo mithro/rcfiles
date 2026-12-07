@@ -5,11 +5,14 @@
 set -e
 set -x
 
-# Setup git submodules.
-git submodule sync --recursive
-git submodule update --recursive --init
-git submodule foreach \
+# Setup git submodules. A step like the rest (run first by default) so that
+# naming steps on the command line really runs only those.
+function submodules {
+	git submodule sync --recursive
 	git submodule update --recursive --init
+	git submodule foreach \
+		git submodule update --recursive --init
+}
 
 # Convert git remote origin to SSH if it's using HTTPS
 CURRENT_ORIGIN=$(git remote get-url origin)
@@ -1046,7 +1049,9 @@ function tmux_saver {
 
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage
-	# (~/.claude/projects, history.jsonl, todos, episodic-memory archive) to
+	# (~/.claude and every ~/.claude-* profile: projects, history.jsonl, todos,
+	# tasks, sessions, file-history, jobs; plus the episodic-memory archive and
+	# Claude Desktop state) to
 	# big-storage:/backups/machines/<machine>/claude-sessions/. Exists because
 	# Claude Code's cleanupPeriodDays sweep deleted months of transcripts on
 	# 2026-09-12 (see bin/claude-sessions-backup.py for the design).
@@ -1062,7 +1067,8 @@ function claude_sessions_backup {
 	#
 	# bash/include/claude-sessions-backup prints a warning at shell start when
 	# this machine (or, on big-storage, any machine) has gone 48h without a
-	# full backup.
+	# full backup. A machine that is retired for good is silenced there with
+	# touch /backups/machines/<machine>/claude-sessions/.retired
 	mkdir -p ~/.config/systemd/user
 	ln -sf "$RCFILES/systemd/user/claude-sessions-backup.service" \
 		~/.config/systemd/user/claude-sessions-backup.service
@@ -1074,6 +1080,20 @@ function claude_sessions_backup {
 
 # Fix permissions
 umask 022
+
+# With arguments, run only the named steps (the function names below) and stop,
+# e.g. after a change to one unit on a host where nothing else should be redone
+# or restarted:
+#   ./setup.sh claude_sessions_backup
+# Without arguments everything below runs, as on a fresh install.
+if [ $# -gt 0 ]; then
+	for STEP in "$@"; do
+		"$STEP"
+	done
+	exit 0
+fi
+
+submodules
 
 bin
 

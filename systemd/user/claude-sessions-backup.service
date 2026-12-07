@@ -1,9 +1,10 @@
 [Unit]
 Description=Back up Claude Code session storage to big-storage
 Documentation=file:%h/rcfiles/bin/claude-sessions-backup.py
-# Hourly mirror (never deleting) of ~/.claude/projects, history.jsonl, todos,
-# the episodic-memory conversation archive and all of Claude Desktop's
-# ~/.config/Claude (login state and caches included) to
+# Hourly mirror (never deleting) of ~/.claude's projects, history.jsonl,
+# todos, tasks, sessions, file-history and jobs, the same from every other
+# profile (~/.claude-*), the episodic-memory conversation archive and all of
+# Claude Desktop's ~/.config/Claude (login state and caches included) to
 # big-storage:/backups/machines/<machine>/claude-sessions/. Exists because Claude
 # Code's cleanupPeriodDays sweep silently deleted months of transcripts on
 # 2026-09-12; the backup is the copy the sweep cannot reach.
@@ -17,9 +18,15 @@ ExecStart=%h/bin/claude-sessions-backup.py
 Environment=SSH_AUTH_SOCK=
 Nice=10
 IOSchedulingClass=idle
-# A laptop off the network just fails this run; the timer retries next hour.
+# A connection that fails (laptop off the network, cross-site tunnel or resolver
+# blip) is tried again inside the run (RETRY_DELAYS in the script); once one
+# job has used those up the run stops, records the failure and the timer tries
+# again next hour.
 # Long enough for a first copy of Desktop's VM images on a slow link, but no
 # longer: the next run, transcripts included, cannot start until this one ends.
+# The script records the SIGTERM this timeout sends; a run killed outright
+# records nothing itself, and the shell include notices that from the age of
+# last-success.
 TimeoutStartSec=3h
 # The script records a SIGTERM and exits 143; a plain stop is not a failure.
 SuccessExitStatus=143
