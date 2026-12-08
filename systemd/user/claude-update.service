@@ -1,0 +1,21 @@
+[Unit]
+Description=Update Claude Code (claude update)
+# Claude Code's own background updater is switched off for every claude
+# process by DISABLE_AUTOUPDATER in /etc/claude-code/managed-settings.json
+# (from dot-claude/etc-claude-code/, where the reasons are). This is the one
+# place a machine updates it: a manual `claude update`, which that setting
+# does not block. The native installer puts each version in its own directory
+# (~/.local/share/claude/versions/) and repoints ~/.local/bin/claude, so
+# running sessions keep the version they started with.
+# Identical on every host. Hosts without a native install skip it.
+ConditionPathExists=%h/.local/bin/claude
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The real binary, not the `claude` on PATH (claude-profile, which would put
+# the update in a profile's resource scope).
+ExecStart=%h/.local/bin/claude update
+Nice=10
+TimeoutStartSec=15min

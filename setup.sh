@@ -603,20 +603,12 @@ function claude {
 		( cd "$NOTIFY_DIR" && ./install_service.sh ) || echo "Warning: claude-notify-gnome focus service not installed"
 	fi
 
-	# Machine-wide managed settings (cleanupPeriodDays), which every claude
-	# process loads, including Agent SDK ones run without user settings. Why:
-	# dot-claude/etc-claude-code/README.md. Never clobber a file that differs.
-	MANAGED_SRC="$DOT_CLAUDE_DIR/etc-claude-code/managed-settings.json"
-	MANAGED_DST=/etc/claude-code/managed-settings.json
-	if [ -f "$MANAGED_SRC" ]; then
-		if [ ! -e "$MANAGED_DST" ]; then
-			echo "Installing $MANAGED_DST"
-			sudo install -D -m 0644 "$MANAGED_SRC" "$MANAGED_DST"
-		elif ! cmp -s "$MANAGED_SRC" "$MANAGED_DST"; then
-			echo "Warning: $MANAGED_DST differs from $MANAGED_SRC; not overwriting:" >&2
-			diff -u "$MANAGED_DST" "$MANAGED_SRC" >&2 || true
-		fi
-	fi
+	# Machine-wide managed settings (cleanupPeriodDays, no background
+	# auto-update), which every claude process loads, in every profile and
+	# including Agent SDK ones run without user settings. Why:
+	# dot-claude/etc-claude-code/README.md. An installed file that is an
+	# earlier version of ours is replaced; one changed by hand never is.
+	"$RCFILES/bin/claude-managed-settings.py" "$DOT_CLAUDE_DIR" || echo "Warning: managed settings not installed; see above" >&2
 
 	# Plugins never update themselves; a stale one is how transcripts were
 	# lost in 2026. Refresh all marketplaces and update every user plugin.
@@ -1096,6 +1088,20 @@ function claude_sessions_backup {
 	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now claude-sessions-backup.timer || true
 }
 
+function claude_update {
+	# Hosts with Claude Code: hourly `claude update` as a user timer. It is the
+	# only updater: the managed settings (installed by the claude step) switch
+	# off the background one in every claude process. Why: the unit file and
+	# dot-claude/etc-claude-code/README.md.
+	mkdir -p ~/.config/systemd/user
+	ln -sf "$RCFILES/systemd/user/claude-update.service" \
+		~/.config/systemd/user/claude-update.service
+	ln -sf "$RCFILES/systemd/user/claude-update.timer" \
+		~/.config/systemd/user/claude-update.timer
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload || true
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now claude-update.timer || true
+}
+
 # Fix permissions
 umask 022
 
@@ -1150,6 +1156,7 @@ tmux_pkg
 tmux_persistence
 tmux_saver
 claude_sessions_backup
+claude_update
 claude_remote_control
 
 if [ $SERVER -ne 1 ]; then
