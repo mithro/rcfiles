@@ -138,6 +138,10 @@ PROJECTS = {
     "tinytapeout": {"base": "code", "plugins": [], "marketplaces": {}},
     # Circuit boards: schematics, layout, fabrication quotes.
     "pcb": {"base": "code", "plugins": [], "marketplaces": {}},
+    # GlobalFoundries 180 nm process and PDK work that is not wafer.space's.
+    "gf180": {"base": "code", "plugins": [], "marketplaces": {}},
+    # Xilinx FPGAs: Vivado installs and builds, Project X-Ray and U-Ray.
+    "xray": {"base": "code", "plugins": [], "marketplaces": {}},
 }
 
 # Switched on in ~/.claude (the full set, for working on Claude Code itself)
