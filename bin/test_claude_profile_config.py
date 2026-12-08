@@ -74,7 +74,7 @@ def main():
         check(
             f"{name}: its own plugins, their marketplaces and its account",
             config["plugins"] == project["plugins"]
-            and config["account"] == project["account"]
+            and config.get("account") == project.get("account")
             and all(
                 plugin.split("@")[1] in config["settings"]["extraKnownMarketplaces"]
                 or plugin in config["settings"]["enabledPlugins"]
@@ -88,8 +88,8 @@ def main():
             and config["links"] == {"rules": "~/.claude/rules"},
         )
         check(
-            f"{name}: its account is a shared one",
-            project["account"] in [a["email"] for a in mod.ACCOUNTS],
+            f"{name}: its account, when it has one, is a shared one",
+            project.get("account") in [None, *(a["email"] for a in mod.ACCOUNTS)],
         )
     for name in mod.SETS:
         config = configs[name]
