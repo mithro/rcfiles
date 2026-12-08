@@ -29,8 +29,9 @@ host's own instructions live (rules/host.md), so they reach every profile.
 
 A project config (PROJECTS below) is a work-type config plus what one project
 needs that settings.json does not have: plugins from the project's own
-marketplace, and the account its profiles log in to. `claude-profile new
-fpgas-online` picks the config of that name by itself.
+marketplace, and the account its profiles log in to (left out for a project
+worked on under several accounts). `claude-profile new fpgas-online` picks
+the config of that name by itself.
 """
 
 import argparse
@@ -106,7 +107,9 @@ SETS = {
 }
 
 # A project's config: the set of the work-type config named by `base`, then
-# the project's own plugins and marketplaces, and its account.
+# the project's own plugins and marketplaces, and its account. A project
+# without `account` is worked on under more than one account: each of its
+# profiles is created with the account named on the command line.
 PROJECTS = {
     # Chip design, and the business around it: run spreadsheets, shipping,
     # documentation. Its plugins are ones settings.json switches on, so their
@@ -131,6 +134,10 @@ PROJECTS = {
             },
         },
     },
+    # Tiny Tapeout: shuttle and demo-board work.
+    "tinytapeout": {"base": "code", "plugins": [], "marketplaces": {}},
+    # Circuit boards: schematics, layout, fabrication quotes.
+    "pcb": {"base": "code", "plugins": [], "marketplaces": {}},
 }
 
 # Switched on in ~/.claude (the full set, for working on Claude Code itself)
@@ -184,8 +191,9 @@ def build_configs(enabled_plugins):
             },
             "plugins": list(project["plugins"]),
             "links": dict(base["links"]),
-            "account": project["account"],
         }
+        if "account" in project:
+            configs[name]["account"] = project["account"]
     return configs
 
 
