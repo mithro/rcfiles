@@ -142,6 +142,8 @@ PROJECTS = {
     "gf180": {"base": "code", "plugins": [], "marketplaces": {}},
     # Xilinx FPGAs: Vivado installs and builds, Project X-Ray and U-Ray.
     "xray": {"base": "code", "plugins": [], "marketplaces": {}},
+    # The evampire project (~/github/mithro/evampire).
+    "evampire": {"base": "code", "plugins": [], "marketplaces": {}},
 }
 
 # Switched on in ~/.claude (the full set, for working on Claude Code itself)
