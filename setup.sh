@@ -1074,6 +1074,7 @@ function claude_remote_control {
 	#     /home/USER/claude-remote to /home/USER/claude-rc (the trust answer)
 	#   in ~/.config/claude-profile/config.json, rename profiles.remote to
 	#     profiles.rc
+	#   ./setup.sh claude_profile   (writes the config `rc` into config.json)
 	#   claude-profile apply --config rc rc && claude-profile setup install
 	#   ./setup.sh claude_remote_control
 	local unit_dir=~/.config/systemd/user unit name=""
@@ -1111,12 +1112,6 @@ function claude_remote_control {
 		"claude-remote-control-watchdog@$name.timer" \
 		"claude-remote-control-refresh@$name.timer" ||
 		echo "claude_remote_control: enabling the units for $name failed; see systemctl --user status" >&2
-	# `enable --now` leaves a server that is already running as it is, and
-	# one started before the unit file last changed still runs the old one.
-	# It is not restarted here (that would end its sessions): say so.
-	if [ "$(XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user show --property=NeedDaemonReload --value "claude-remote-control@$name.service")" = yes ]; then
-		echo "claude_remote_control: claude-remote-control@$name.service changed on disk; run: systemctl --user daemon-reload" >&2
-	fi
 }
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage

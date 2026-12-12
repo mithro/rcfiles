@@ -14,6 +14,9 @@ After=claude-update.service network-online.target
 
 [Service]
 Type=oneshot
+# Skipped, not failed, on a host whose claude-profile is too old to have the
+# `remote` command (ExecCondition: a non-zero exit below 255 skips the unit).
+ExecCondition=/bin/sh -c '/usr/bin/claude-profile help | grep -q "^  remote "'
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/claude-profile remote refresh --unit claude-remote-control@%i.service --force-after 24h rc
 Nice=10

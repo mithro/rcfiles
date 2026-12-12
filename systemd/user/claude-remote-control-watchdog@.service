@@ -2,13 +2,16 @@
 Description=Check that Claude Code Remote Control as %i is connected
 # What it does and when it leaves the server alone (offline, not logged in,
 # unit not enabled): `claude-profile remote watchdog`, in claude-profile's
-# README under "A Remote Control server". Skipped on a host whose
-# claude-profile is too old to have the command, or that has no login yet.
+# README under "A Remote Control server". Skipped on a host without
+# claude-profile, or that has no login yet.
 ConditionPathExists=/usr/bin/claude-profile
 ConditionPathExists=%h/.claude-rc/.credentials.json
 
 [Service]
 Type=oneshot
+# Skipped, not failed, on a host whose claude-profile is too old to have the
+# `remote` command (ExecCondition: a non-zero exit below 255 skips the unit).
+ExecCondition=/bin/sh -c '/usr/bin/claude-profile help | grep -q "^  remote "'
 # ~/.local/bin: where claude-profile finds Claude Code's own binary, to
 # compare the server's version with.
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
