@@ -238,6 +238,16 @@ _claude_completion_values() {
     fi
 }
 
+# _claude_completion_redirect WORD succeeds if WORD is a redirection: an
+# operator (>, >>, <, <>, >|, &>, &>>, with or without a file descriptor
+# number before it), and the file after it if it is in the same word. It
+# sets, in the caller's locals, redirect_file to that file ("" if none).
+_claude_completion_redirect() {
+    local re='^([0-9]*|&)(>>|<>|>\||<|>)(.*)$'
+    [[ $1 =~ $re ]] || return 1
+    redirect_file=${BASH_REMATCH[3]}
+}
+
 # _claude_completion reads the line as Claude's parser (commander) does:
 # a flag's value is never a subcommand or a flag, and a subcommand is only
 # ever the first positional word of the command before it, so the words of
@@ -286,9 +296,21 @@ _claude_completion() {
     _claude_completion_spec "$path"
     # pos counts the command's positional words; pending is the value of
     # the flag just before; many that of a flag whose values may go on.
-    local pos=0 dashdash=0 pending="" many="" w s name
+    local pos=0 dashdash=0 pending="" many="" w s name redirect_file
     for ((i = 1; i < cword; i++)); do
         w=${words[i]}
+        # A redirection is the shell's, not Claude's: pass over it and its
+        # file. bash splits 2>file into 2, > and file: the 2 goes with it.
+        if _claude_completion_redirect "$w"; then
+            if [[ -z $redirect_file ]]; then
+                ((i += 1))
+            fi
+            continue
+        fi
+        if [[ $w =~ ^[0-9]+$ ]] && _claude_completion_redirect "${words[i + 1]}" &&
+            [[ ${COMP_LINE-} == *"$w${words[i + 1]}"* ]]; then
+            continue
+        fi
         if [[ -n $pending ]]; then
             value=$pending
             pending=
@@ -333,6 +355,22 @@ _claude_completion() {
         ((pos += 1))
     done
 
+    # The file of a redirection. bash makes the operator a word of its own,
+    # and readline replaces only what follows it; where bash did not split
+    # it off (>file), the operator stays in front.
+    if _claude_completion_redirect "$cur"; then
+        if [[ -z $redirect_file ]]; then
+            _claude_completion_values file "" ""
+        else
+            _claude_completion_values file "${cur%"$redirect_file"}" "$redirect_file"
+        fi
+        return 0
+    fi
+    if ((cword > 1)) && _claude_completion_redirect "${words[cword - 1]}" &&
+        [[ -z $redirect_file ]]; then
+        _claude_completion_values file "" "$cur"
+        return 0
+    fi
     # The value of the flag before.
     if [[ -n $pending ]] && ! [[ $pending == *:opt && $cur == -* ]]; then
         _claude_completion_values "$pending" "" "$cur"
