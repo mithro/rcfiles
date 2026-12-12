@@ -1,0 +1,14 @@
+[Unit]
+Description=Hourly: bring Claude Code Remote Control as %i up to date
+
+[Timer]
+OnCalendar=hourly
+# Catch up after a power-off: fire at once if a run was missed.
+Persistent=true
+# Spread the hosts out, as claude-update.timer does.
+RandomizedDelaySec=15min
+AccuracySec=1min
+Unit=claude-remote-control-refresh@%i.service
+
+[Install]
+WantedBy=timers.target

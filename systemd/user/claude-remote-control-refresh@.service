@@ -1,0 +1,28 @@
+[Unit]
+Description=Bring Claude Code Remote Control as %i up to date
+# Applies profile rc's claude-profile config, updates its plugins, and
+# restarts the server when it runs an older Claude Code than the installed
+# one: at once when its sessions are idle, after 24 hours whatever they are
+# doing. See `claude-profile remote refresh` in claude-profile's README.
+ConditionPathExists=/usr/bin/claude-profile
+ConditionPathExists=%h/.claude-rc/.credentials.json
+# Each run first runs `claude update` (claude-update.service, also on its
+# own hourly timer), so "the installed one" is the latest there is. A failed
+# update (offline) does not stop the refresh.
+Wants=claude-update.service network-online.target
+After=claude-update.service network-online.target
+
+[Service]
+Type=oneshot
+# Skipped, not failed, on a host whose claude-profile is older than
+# 0.0.post777 (ExecCondition: a non-zero exit below 255 skips the unit).
+# That is the first build whose watchdog backs off between restarts that
+# did not help and whose refresh restarts once per version; the builds from
+# 0.0.post759 have the `remote` command without either. The same number is
+# CLAUDE_PROFILE_REMOTE_MIN in setup.sh, which warns about an older one.
+# ($$ is systemd's way to write a $ for the shell.)
+ExecCondition=/bin/sh -c 'dpkg --compare-versions "$$(/usr/bin/claude-profile version | cut -d" " -f2)" ge 0.0.post777'
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/claude-profile remote refresh --unit claude-remote-control@%i.service --force-after 24h rc
+Nice=10
+TimeoutStartSec=30min

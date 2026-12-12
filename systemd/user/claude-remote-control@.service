@@ -3,26 +3,41 @@
 # start and drive sessions on this one. The instance name is the name the
 # host is listed under, e.g. claude-remote-control@big-storage.service.
 #
-# It runs in the claude-profile profile `remote` (~/.claude-remote), in
-# ~/claude-remote, an empty directory of its own, so that trusting the
-# workspace pre-approves nothing. setup.sh's claude_remote_control step links
-# this unit; the one-time interactive steps it cannot do are listed there.
+# It runs in the claude-profile profile `rc` (~/.claude-rc, account
+# me@mith.ro, config `rc`), in ~/claude-rc, an empty directory of its own, so
+# that trusting the workspace pre-approves nothing. setup.sh's
+# claude_remote_control step links this unit and, once the profile is logged
+# in, enables it with its two timers; the one-time interactive steps it
+# cannot do are listed there.
+#
+# Two timers look after it, both through `claude-profile remote` (whose
+# README says exactly what each does):
+#   claude-remote-control-watchdog@  every 5 minutes: restart it when it
+#                                    holds no connection while the internet
+#                                    is up, start it when it has stopped
+#   claude-remote-control-refresh@   hourly: apply the profile's config,
+#                                    update its plugins, and restart it onto
+#                                    a new Claude Code (when idle, or after
+#                                    24 hours whatever it is doing)
+# A restart ends everything in this unit's control group: the sessions, and
+# anything one of them left running (a tmux server started from a session
+# too). Start long jobs from a login shell or the tmux-server unit instead.
 #
 # Claude Code's own binary is started, not claude-profile's `claude`
 # launcher: the launcher needs a terminal to ask which profile, and ignores
 # CLAUDE_CONFIG_DIR.
 [Unit]
-Description=Claude Code Remote Control as %i (profile remote)
+Description=Claude Code Remote Control as %i (profile rc)
 Documentation=https://code.claude.com/docs/en/remote-control
 After=network-online.target
 # Not logged in yet: stay down quietly instead of restarting every 30 s.
-ConditionPathExists=%h/.claude-remote/.credentials.json
+ConditionPathExists=%h/.claude-rc/.credentials.json
 
 [Service]
 Type=simple
-WorkingDirectory=%h/claude-remote
-Environment=CLAUDE_CONFIG_DIR=%h/.claude-remote
-Environment=CLAUDE_PROFILE=remote
+WorkingDirectory=%h/claude-rc
+Environment=CLAUDE_CONFIG_DIR=%h/.claude-rc
+Environment=CLAUDE_PROFILE=rc
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/claude remote-control --name %i
 Restart=always
