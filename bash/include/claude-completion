@@ -1,351 +1,372 @@
-# Bash completion for Claude Code CLI
-# Provides tab completion for CLI flags, subcommands, and option values.
+# Bash completion for Claude Code 2.1.346: its subcommands, their flags and
+# the values the flags take. Plain bash: it needs no bash-completion package.
 #
-# The lists are Claude Code 2.1.346's, kept by hand. The same lists are in
-# go-claude-profile (internal/cli/claude_table.go), whose package ships a
-# completion for `claude` that also completes session names after --resume;
-# where that package's file is installed, it is used instead of this one.
+# The table (_claude_completion_spec) is kept by hand from `claude --help`
+# and each subcommand's --help. The same table is in go-claude-profile
+# (internal/cli/claude_table.go): bring both up to date together. That
+# package installs a completion for claude of its own, which also offers
+# session names after --resume; where it is installed, this file stands
+# aside.
 
-# Guard: only load if bash completion is available
-if ! type complete >/dev/null 2>&1; then
-    return 0
-fi
+[ -n "${BASH_VERSION-}" ] || return 0
 
 # go-claude-profile's completion for claude (loaded by bash-completion on the
-# first Tab) knows the same lists and the sessions too: leave claude to it.
+# first Tab) knows the same table and the sessions too: leave claude to it.
 if [ -r /usr/share/bash-completion/completions/claude ]; then
     return 0
 fi
 
-_claude_completion() {
-    local cur prev
-    COMPREPLY=()
-    cur="${COMP_WORDS[COMP_CWORD]}"
-    prev="${COMP_WORDS[COMP_CWORD-1]}"
-
-    # Top-level subcommands
-    local subcommands="accept-program agents attach auth auto-mode doctor gateway import install kill logs mcp plugin plugins purge respawn rm setup-token stop ultrareview update upgrade"
-
-    # Top-level options (long form)
-    local options="
-        --add-dir
-        --agent
-        --agents
-        --allow-account-switch
-        --allow-dangerously-skip-permissions
-        --allowedTools --allowed-tools
-        --append-system-prompt
-        --autocompact
-        --ax-screen-reader
-        --bg --background
-        --bare
-        --betas
-        --brief
-        --chrome
-        --cloud
-        --continue
-        --dangerously-skip-permissions
-        --debug
-        --debug-file
-        --desktop
-        --disable-slash-commands
-        --disallowedTools --disallowed-tools
-        --effort
-        --environment
-        --exclude-dynamic-system-prompt-sections
-        --fallback-model
-        --file
-        --fork-session
-        --forward-subagent-text
-        --from-pr
-        --help
-        --ide
-        --include-hook-events
-        --include-partial-messages
-        --input-format
-        --json-schema
-        --max-budget-usd
-        --mcp-config
-        --model
-        --name
-        --no-chrome
-        --no-session-persistence
-        --output-format
-        --permission-mode
-        --permission-prompts
-        --plugin-dir
-        --plugin-url
-        --print
-        --prompt-suggestions
-        --remote-control
-        --remote-control-session-name-prefix
-        --replay-user-messages
-        --restricted
-        --resume
-        --safe-mode
-        --session-id
-        --setting-sources
-        --settings
-        --strict-mcp-config
-        --system-prompt
-        --system-prompt-snapshot
-        --teleport
-        --tmux
-        --tools
-        --verbose
-        --version
-        --worktree
-    "
-
-    # Short options
-    local short_options="-c -d -h -n -p -r -v -w"
-
-    # Complete option values based on previous word
-    case "$prev" in
-        --model|--fallback-model)
-            COMPREPLY=( $(compgen -W "sonnet opus haiku fable claude-fable-5-2 claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5" -- "$cur") )
-            return 0
-            ;;
-        --permission-mode)
-            COMPREPLY=( $(compgen -W "acceptEdits auto bypassPermissions manual dontAsk plan" -- "$cur") )
-            return 0
-            ;;
-        --output-format)
-            COMPREPLY=( $(compgen -W "text json stream-json" -- "$cur") )
-            return 0
-            ;;
-        --input-format)
-            COMPREPLY=( $(compgen -W "text stream-json" -- "$cur") )
-            return 0
-            ;;
-        --effort)
-            COMPREPLY=( $(compgen -W "low medium high xhigh max" -- "$cur") )
-            return 0
-            ;;
-        --permission-prompts)
-            COMPREPLY=( $(compgen -W "host none" -- "$cur") )
-            return 0
-            ;;
-        --system-prompt-snapshot)
-            COMPREPLY=( $(compgen -W "on off" -- "$cur") )
-            return 0
-            ;;
-        --prompt-suggestions)
-            COMPREPLY=( $(compgen -W "true false" -- "$cur") )
-            return 0
-            ;;
-        --autocompact)
-            COMPREPLY=( $(compgen -W "auto" -- "$cur") )
-            return 0
-            ;;
-        --debug-file|--settings|--mcp-config|--plugin-dir)
-            # File/directory completion
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            return 0
-            ;;
-        --add-dir)
-            # Directory completion
-            COMPREPLY=( $(compgen -d -- "$cur") )
-            return 0
-            ;;
-        --setting-sources)
-            COMPREPLY=( $(compgen -W "user project local user,project user,project,local project,local" -- "$cur") )
-            return 0
-            ;;
+# _claude_completion_spec PATH sets, in the caller's locals, what the
+# command PATH (its canonical subcommand names after claude, "" for claude
+# itself) takes:
+#   subs   its subcommands; ALIAS=NAME is another name for NAME;
+#   flags  its flags besides -h|--help: NAMES or NAMES=VALUE, the names
+#          joined by |. VALUE is what the value names: text (anything:
+#          nothing is offered), file, dir, or a word list of
+#          _claude_completion_list; then :opt if the value may be left out,
+#          or :many if more values may follow it (<values...>);
+#   args   what its positional arguments name, in order, as VALUE does.
+_claude_completion_spec() {
+    subs= flags= args=
+    case $1 in
+    "")
+        subs="accept-program agents attach auth auto-mode doctor gateway
+            import install logs mcp plugin plugins=plugin purge respawn rm
+            setup-token stop kill=stop ultrareview update upgrade=update"
+        flags="--add-dir=dir:many --agent=text --agents=text
+            --allow-account-switch --allow-dangerously-skip-permissions
+            --allowedTools|--allowed-tools=text:many
+            --append-system-prompt=text --autocompact=autocompact
+            --ax-screen-reader --bg|--background --bare --betas=text:many
+            --brief --chrome --cloud=text:opt -c|--continue
+            --dangerously-skip-permissions -d|--debug=text:opt
+            --debug-file=file --desktop --disable-slash-commands
+            --disallowedTools|--disallowed-tools=text:many --effort=efforts
+            --environment=text --exclude-dynamic-system-prompt-sections
+            --fallback-model=models --file=text:many --fork-session
+            --forward-subagent-text --from-pr=text:opt --ide
+            --include-hook-events --include-partial-messages
+            --input-format=input-formats --json-schema=text
+            --max-budget-usd=text --mcp-config=file:many --model=models
+            -n|--name=text --no-chrome --no-session-persistence
+            --output-format=output-formats --permission-mode=permission-modes
+            --permission-prompts=permission-prompts --plugin-dir=file
+            --plugin-url=text -p|--print
+            --prompt-suggestions=prompt-suggestions:opt
+            --remote-control=text:opt
+            --remote-control-session-name-prefix=text
+            --replay-user-messages --restricted -r|--resume=text:opt
+            --safe-mode --session-id=text --setting-sources=setting-sources
+            --settings=file --strict-mcp-config --system-prompt=text
+            --system-prompt-snapshot=on-off --teleport=text:opt --tmux
+            --tools=text:many --verbose -v|--version -w|--worktree=text:opt"
+        args="text" # the prompt
+        ;;
+    accept-program) args="file" ;;
+    agents)
+        flags="--add-dir=dir:many --agent=text --all
+            --allow-dangerously-skip-permissions --cwd=dir
+            --dangerously-skip-permissions --effort=efforts --json
+            --mcp-config=file --model=models --permission-mode=permission-modes
+            --plugin-dir=file --restricted --setting-sources=setting-sources
+            --settings=file --strict-mcp-config"
+        ;;
+    auth) subs="login logout status help" ;;
+    "auth login") flags="--claudeai --console --email=text --sso" ;;
+    "auth status") flags="--json --text" ;;
+    auto-mode) subs="config critique defaults reset help" ;;
+    "auto-mode critique") flags="--model=models" ;;
+    "auto-mode defaults") flags="--label=text" ;;
+    "auto-mode reset") flags="-y|--yes" ;;
+    gateway) flags="--check=gateway-checks:many --config=file" ;;
+    import) flags="--dry-run --yes" args="import-sources" ;;
+    install) flags="--force" args="channels" ;;
+    mcp)
+        subs="add add-from-claude-desktop add-json get list login logout
+            remove reset-project-choices serve help"
+        ;;
+    "mcp add")
+        flags="--callback-port=text --client-id=text --client-secret
+            -e|--env=text:many -H|--header=text:many -s|--scope=mcp-scopes
+            -t|--transport=transports --web"
+        ;;
+    "mcp add-from-claude-desktop" | "mcp remove") flags="-s|--scope=mcp-scopes" ;;
+    "mcp add-json") flags="--client-secret -s|--scope=mcp-scopes" ;;
+    "mcp login") flags="--no-browser" ;;
+    "mcp serve") flags="-d|--debug --verbose" ;;
+    plugin)
+        subs="configure details disable enable eval init new=init install
+            i=install list marketplace prune autoremove=prune
+            restore-set-aside tag test uninstall remove=uninstall update
+            validate help"
+        ;;
+    "plugin configure") flags="--json --values-stdin" ;;
+    "plugin disable") flags="-a|--all --json -s|--scope=plugin-scopes" ;;
+    "plugin enable") flags="--json -s|--scope=plugin-scopes" ;;
+    "plugin eval")
+        subs="init help"
+        flags="--ablation=ablations --allow-real-servers
+            --allow-tools=text:many --case=text -j|--concurrency=text
+            --disallow-tools=text:many --eval-dir=text --json=file:opt
+            --judge-model=models --keep-temp --max-cost-usd=text --mocks=mocks
+            --model=models --no-publish --no-scaffold --output-dir=dir
+            --publish-report --report=file --runs=text --scaffold
+            --tag=text:many --threshold=text --trust-plugin --verbose"
+        ;;
+    "plugin eval init") flags="--bare --eval-dir=text -i|--interactive" ;;
+    "plugin init")
+        flags="--author=text --author-email=text --description=text
+            -f|--force --with=plugin-parts:many"
+        ;;
+    "plugin install")
+        flags="--accept-command=text --config=text --json --marketplace=text
+            -s|--scope=plugin-scopes -y|--yes"
+        ;;
+    "plugin list") flags="--available --data-size=text:opt --json" ;;
+    "plugin marketplace") subs="add list remove rm=remove update help" ;;
+    "plugin marketplace add")
+        flags="--claudeai --json --scope=plugin-scopes --sparse=text:many"
+        ;;
+    "plugin marketplace list" | "plugin marketplace update") flags="--json" ;;
+    "plugin marketplace remove") flags="--json --scope=plugin-scopes" ;;
+    "plugin prune") flags="--dry-run -s|--scope=plugin-scopes -y|--yes" ;;
+    "plugin restore-set-aside") flags="--discard" ;;
+    "plugin tag")
+        flags="--dry-run -f|--force -m|--message=text --push --remote=text"
+        args="dir"
+        ;;
+    "plugin test") args="dir" ;;
+    "plugin uninstall")
+        flags="--json --keep-data --prune -s|--scope=plugin-scopes -y|--yes"
+        ;;
+    "plugin update")
+        flags="--accept-command=text --json -s|--scope=plugin-update-scopes
+            -y|--yes"
+        ;;
+    "plugin validate")
+        flags="--json --profile=validate-profiles --strict"
+        args="file"
+        ;;
+    purge) flags="--all --dry-run -i|--interactive -y|--yes" args="dir" ;;
+    respawn) flags="--all" ;;
+    rm) flags="--discard-unpushed=text --force-remove-worktree=text" ;;
+    ultrareview)
+        flags="--json --no-post --post --timeout=text --trust-workspace"
+        ;;
     esac
+    flags="-h|--help $flags"
+}
 
-    # Detect which subcommand (if any) we're in
-    local subcmd=""
-    local subcmd_idx=0
-    local i
-    for (( i=1; i < COMP_CWORD; i++ )); do
-        case "${COMP_WORDS[i]}" in
-            accept-program|agents|attach|auth|auto-mode|doctor|gateway|import|install|kill|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|ultrareview|update|upgrade)
-                subcmd="${COMP_WORDS[i]}"
-                subcmd_idx=$i
-                break
-                ;;
-        esac
+# _claude_completion_list NAME sets, in the caller's locals, list to the
+# words of the word list NAME.
+_claude_completion_list() {
+    case $1 in
+    ablations) list="none with-without" ;;
+    autocompact) list="auto" ;;
+    channels) list="stable latest" ;;
+    efforts) list="low medium high xhigh max" ;;
+    gateway-checks) list="config" ;;
+    import-sources) list="codex gemini cursor" ;;
+    input-formats) list="text stream-json" ;;
+    mcp-scopes) list="local user project" ;;
+    mocks) list="record off" ;;
+    models)
+        list="sonnet opus haiku fable claude-fable-5-2 claude-opus-5-5
+            claude-sonnet-5-5 claude-haiku-5-5"
+        ;;
+    on-off) list="on off" ;;
+    output-formats) list="text json stream-json" ;;
+    permission-modes) list="acceptEdits auto bypassPermissions manual dontAsk plan" ;;
+    permission-prompts) list="host none" ;;
+    plugin-parts) list="skills agents hooks mcp lsp output-style channel" ;;
+    plugin-scopes) list="user project local" ;;
+    plugin-update-scopes) list="user project local managed" ;;
+    prompt-suggestions) list="true false" ;;
+    setting-sources)
+        list="user project local user,project user,project,local project,local"
+        ;;
+    transports) list="stdio sse http" ;;
+    validate-profiles) list="directory" ;;
+    *) list= ;;
+    esac
+}
+
+# _claude_completion_flag NAME sets, in the caller's locals, value to what
+# the flag NAME of the command in flags takes ("" for no value), and fails
+# if the command has no such flag.
+_claude_completion_flag() {
+    local spec
+    for spec in $flags; do
+        if [[ "|${spec%%=*}|" == *"|$1|"* ]]; then
+            value=
+            if [[ $spec == *=* ]]; then
+                value=${spec#*=}
+            fi
+            return 0
+        fi
     done
+    return 1
+}
 
-    # The word after the subcommand that is one of the given words, if any
-    _claude_completion_sub() {
-        local j
-        for (( j=subcmd_idx+1; j < COMP_CWORD; j++ )); do
-            case " $1 " in
-                *" ${COMP_WORDS[j]} "*)
-                    echo "${COMP_WORDS[j]}"
-                    return 0
-                    ;;
-            esac
-        done
-    }
-
-    # Subcommand-specific completions
-    case "$subcmd" in
-        mcp)
-            local mcp_words="add add-from-claude-desktop add-json get help list login logout remove reset-project-choices serve"
-            local mcp_subcmd
-            mcp_subcmd="$(_claude_completion_sub "$mcp_words")"
-            case "$prev" in
-                -t|--transport)
-                    COMPREPLY=( $(compgen -W "stdio sse http" -- "$cur") )
-                    return 0
-                    ;;
-                -s|--scope)
-                    COMPREPLY=( $(compgen -W "local user project" -- "$cur") )
-                    return 0
-                    ;;
-            esac
-            case "$mcp_subcmd" in
-                "")
-                    COMPREPLY=( $(compgen -W "$mcp_words" -- "$cur") )
-                    ;;
-                add)
-                    COMPREPLY=( $(compgen -W "--callback-port --client-id --client-secret -e --env -H --header -h --help -s --scope -t --transport --web" -- "$cur") )
-                    ;;
-                add-json)
-                    COMPREPLY=( $(compgen -W "--client-secret -s --scope --help" -- "$cur") )
-                    ;;
-                add-from-claude-desktop|remove)
-                    COMPREPLY=( $(compgen -W "-s --scope --help" -- "$cur") )
-                    ;;
-                login)
-                    COMPREPLY=( $(compgen -W "--no-browser --help" -- "$cur") )
-                    ;;
-                serve)
-                    COMPREPLY=( $(compgen -W "-d --debug --verbose --help" -- "$cur") )
-                    ;;
-            esac
-            return 0
-            ;;
-        auth)
-            local auth_subcmd
-            auth_subcmd="$(_claude_completion_sub "help login logout status")"
-            case "$auth_subcmd" in
-                "")
-                    COMPREPLY=( $(compgen -W "help login logout status" -- "$cur") )
-                    ;;
-                login)
-                    COMPREPLY=( $(compgen -W "--claudeai --console --email --sso --help" -- "$cur") )
-                    ;;
-                status)
-                    COMPREPLY=( $(compgen -W "--json --text --help" -- "$cur") )
-                    ;;
-            esac
-            return 0
-            ;;
-        plugin|plugins)
-            local plugin_words="autoremove configure details disable enable eval help i init install list marketplace new prune remove restore-set-aside tag test uninstall update validate"
-            local plugin_subcmd
-            plugin_subcmd="$(_claude_completion_sub "$plugin_words")"
-            case "$prev" in
-                -s|--scope)
-                    if [ "$plugin_subcmd" = update ]; then
-                        COMPREPLY=( $(compgen -W "user project local managed" -- "$cur") )
-                    else
-                        COMPREPLY=( $(compgen -W "user project local" -- "$cur") )
-                    fi
-                    return 0
-                    ;;
-            esac
-            case "$plugin_subcmd" in
-                "")
-                    COMPREPLY=( $(compgen -W "$plugin_words" -- "$cur") )
-                    ;;
-                marketplace)
-                    local mp_words="add help list remove rm update"
-                    local mp_subcmd="" j
-                    for (( j=subcmd_idx+2; j < COMP_CWORD; j++ )); do
-                        case " $mp_words " in
-                            *" ${COMP_WORDS[j]} "*) mp_subcmd="${COMP_WORDS[j]}"; break ;;
-                        esac
-                    done
-                    if [ -z "$mp_subcmd" ]; then
-                        COMPREPLY=( $(compgen -W "$mp_words" -- "$cur") )
-                    fi
-                    ;;
-            esac
-            return 0
-            ;;
-        auto-mode)
-            if [ -z "$(_claude_completion_sub "config critique defaults help reset")" ]; then
-                COMPREPLY=( $(compgen -W "config critique defaults help reset" -- "$cur") )
-            fi
-            return 0
-            ;;
-        install)
-            if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--force --help" -- "$cur") )
-            else
-                COMPREPLY=( $(compgen -W "stable latest" -- "$cur") )
-            fi
-            return 0
-            ;;
-        import)
-            if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--dry-run --yes --help" -- "$cur") )
-            else
-                COMPREPLY=( $(compgen -W "codex gemini cursor" -- "$cur") )
-            fi
-            return 0
-            ;;
-        purge)
-            if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--all --dry-run -i --interactive -y --yes --help" -- "$cur") )
-            else
-                COMPREPLY=( $(compgen -d -- "$cur") )
-            fi
-            return 0
-            ;;
-        gateway)
-            case "$prev" in
-                --config)
-                    COMPREPLY=( $(compgen -f -- "$cur") )
-                    ;;
-                *)
-                    COMPREPLY=( $(compgen -W "--check --config --help" -- "$cur") )
-                    ;;
-            esac
-            return 0
-            ;;
-        agents)
-            COMPREPLY=( $(compgen -W "--add-dir --agent --all --allow-dangerously-skip-permissions --cwd --dangerously-skip-permissions --effort --json --mcp-config --model --permission-mode --plugin-dir --restricted --setting-sources --settings --strict-mcp-config --help" -- "$cur") )
-            return 0
-            ;;
-        ultrareview)
-            COMPREPLY=( $(compgen -W "--json --no-post --post --timeout --trust-workspace --help" -- "$cur") )
-            return 0
-            ;;
-        rm)
-            COMPREPLY=( $(compgen -W "--discard-unpushed --force-remove-worktree --help" -- "$cur") )
-            return 0
-            ;;
-        respawn)
-            COMPREPLY=( $(compgen -W "--all --help" -- "$cur") )
-            return 0
-            ;;
-        accept-program)
-            COMPREPLY=( $(compgen -f -- "$cur") )
-            return 0
-            ;;
-        attach|doctor|kill|logs|setup-token|stop|update|upgrade)
-            # These take no flags but --help
-            if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
-            fi
-            return 0
-            ;;
+# _claude_completion_values VALUE PREFIX CUR sets COMPREPLY to what VALUE
+# (as in _claude_completion_spec) offers for CUR, each after PREFIX.
+_claude_completion_values() {
+    local kind=${1%%:*} list
+    case $kind in
+    text) ;;
+    file | dir)
+        # compopt works only while bash is completing, which sets COMP_TYPE.
+        if [[ -n ${COMP_TYPE-} ]]; then
+            compopt -o filenames
+        fi
+        if [[ $kind == file ]]; then
+            mapfile -t COMPREPLY < <(compgen -f -- "$3")
+        else
+            mapfile -t COMPREPLY < <(compgen -d -- "$3")
+        fi
+        ;;
+    *)
+        _claude_completion_list "$kind"
+        mapfile -t COMPREPLY < <(compgen -W "$list" -- "$3")
+        ;;
     esac
-
-    # Top-level completion
-    if [[ "$cur" == --* ]]; then
-        COMPREPLY=( $(compgen -W "$options" -- "$cur") )
-    elif [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "$short_options $options" -- "$cur") )
-    else
-        COMPREPLY=( $(compgen -W "$subcommands" -- "$cur") )
+    if [[ -n $2 && ${#COMPREPLY[@]} -gt 0 ]]; then
+        COMPREPLY=("${COMPREPLY[@]/#/$2}")
     fi
 }
 
-complete -o default -F _claude_completion claude
+# _claude_completion reads the line as Claude's parser (commander) does:
+# a flag's value is never a subcommand or a flag, and a subcommand is only
+# ever the first positional word of the command before it, so the words of
+# a prompt are never subcommands. A flag the table lacks is passed over as
+# one that takes no value.
+_claude_completion() {
+    local IFS=$' \t\n'
+    COMPREPLY=()
+
+    # bash splits --flag=value into --flag, = and value: put them together
+    # again. split is 1 when the word being completed was split so: readline
+    # then replaces only what follows the =.
+    local -a words=()
+    local i n split=0
+    for ((i = 0; i <= COMP_CWORD && i < ${#COMP_WORDS[@]}; i++)); do
+        n=${#words[@]}
+        if [[ ${COMP_WORDS[i]} == "=" ]] && ((n > 1)) && [[ ${words[n - 1]} == -?* ]]; then
+            words[n - 1]+="="
+            if ((i < COMP_CWORD)); then
+                ((i += 1))
+                words[n - 1]+=${COMP_WORDS[i]}
+            fi
+            if ((i == COMP_CWORD)); then
+                split=1
+            fi
+            continue
+        fi
+        words+=("${COMP_WORDS[i]}")
+    done
+    local cword=$((${#words[@]} - 1))
+    local cur=${words[cword]}
+
+    local path="" subs flags args value
+    _claude_completion_spec "$path"
+    # pos counts the command's positional words; pending is the value of
+    # the flag just before; many that of a flag whose values may go on.
+    local pos=0 dashdash=0 pending="" many="" w s name
+    for ((i = 1; i < cword; i++)); do
+        w=${words[i]}
+        if [[ -n $pending ]]; then
+            value=$pending
+            pending=
+            if [[ $value != *:opt || $w != -?* || $w == -- ]]; then
+                if [[ $value == *:many ]]; then
+                    many=$value
+                fi
+                continue
+            fi
+        fi
+        if ((dashdash)); then
+            ((pos += 1))
+            continue
+        fi
+        if [[ $w == -- ]]; then
+            dashdash=1
+            continue
+        fi
+        if [[ $w == -?* ]]; then
+            many=
+            if _claude_completion_flag "${w%%=*}" && [[ -n $value && $w != *=* ]]; then
+                pending=$value
+            fi
+            continue
+        fi
+        if [[ -n $many ]]; then
+            continue
+        fi
+        if ((pos == 0)); then
+            name=
+            for s in $subs; do
+                if [[ ${s%%=*} == "$w" ]]; then
+                    name=${s#*=}
+                fi
+            done
+            if [[ -n $name ]]; then
+                path=${path:+$path }$name
+                _claude_completion_spec "$path"
+                continue
+            fi
+        fi
+        ((pos += 1))
+    done
+
+    # The value of the flag before.
+    if [[ -n $pending ]] && ! [[ $pending == *:opt && $cur == -* ]]; then
+        _claude_completion_values "$pending" "" "$cur"
+        return 0
+    fi
+    # After --, every word is a positional one.
+    if ((dashdash)); then
+        set -- $args
+        if ((pos < $#)); then
+            _claude_completion_values "${@:pos+1:1}" "" "$cur"
+        fi
+        return 0
+    fi
+    if [[ $cur == -* ]]; then
+        if [[ $cur == *=* ]]; then
+            # --flag=value: readline keeps --flag= if bash split it off.
+            if _claude_completion_flag "${cur%%=*}" && [[ -n $value ]]; then
+                if ((split)); then
+                    _claude_completion_values "$value" "" "${cur#*=}"
+                else
+                    _claude_completion_values "$value" "${cur%%=*}=" "${cur#*=}"
+                fi
+            fi
+            return 0
+        fi
+        local all=""
+        for s in $flags; do
+            all+=" ${s%%=*}"
+        done
+        mapfile -t COMPREPLY < <(compgen -W "${all//|/ }" -- "$cur")
+        return 0
+    fi
+    if [[ -n $many ]]; then
+        _claude_completion_values "$many" "" "$cur"
+        return 0
+    fi
+    # A positional word: the command's argument, or a subcommand.
+    set -- $args
+    if ((pos < $#)); then
+        _claude_completion_values "${@:pos+1:1}" "" "$cur"
+    fi
+    if ((pos == 0)) && [[ -n $subs ]]; then
+        local names=""
+        for s in $subs; do
+            names+=" ${s%%=*}"
+        done
+        mapfile -t -O "${#COMPREPLY[@]}" COMPREPLY < <(compgen -W "$names" -- "$cur")
+    fi
+    return 0
+}
+
+complete -F _claude_completion claude
