@@ -247,6 +247,18 @@ _claude_completion() {
     local IFS=$' \t\n'
     COMPREPLY=()
 
+    # A shell that read this file before go-claude-profile's package was
+    # installed: hand claude back, and 124 has bash ask again, so that
+    # bash-completion's loader picks up the package's file.
+    if [[ -r /usr/share/bash-completion/completions/claude ]]; then
+        local specs
+        specs=$(complete -p)
+        if [[ $specs$'\n' == *" -F _claude_completion claude"$'\n'* ]]; then
+            complete -r claude
+            return 124
+        fi
+    fi
+
     # bash splits --flag=value into --flag, = and value: put them together
     # again. split is 1 when the word being completed was split so: readline
     # then replaces only what follows the =.
