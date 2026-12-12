@@ -1,0 +1,20 @@
+[Unit]
+Description=Bring Claude Code Remote Control as %i up to date
+# Applies profile rc's claude-profile config, updates its plugins, and
+# restarts the server when it runs an older Claude Code than the installed
+# one: at once when its sessions are idle, after 24 hours whatever they are
+# doing. See `claude-profile remote refresh` in claude-profile's README.
+ConditionPathExists=/usr/bin/claude-profile
+ConditionPathExists=%h/.claude-rc/.credentials.json
+# Each run first runs `claude update` (claude-update.service, also on its
+# own hourly timer), so "the installed one" is the latest there is. A failed
+# update (offline) does not stop the refresh.
+Wants=claude-update.service network-online.target
+After=claude-update.service network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/claude-profile remote refresh --unit claude-remote-control@%i.service --force-after 24h rc
+Nice=10
+TimeoutStartSec=30min
