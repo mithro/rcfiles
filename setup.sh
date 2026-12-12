@@ -1040,22 +1040,58 @@ function tmux_saver {
 }
 
 function claude_remote_control {
-	# The always-on hosts. Links the Claude Code Remote Control unit
-	# (systemd/user/claude-remote-control@.service); it starts nothing.
-	# Four steps need a person and a terminal, once per host:
-	#   1. claude-profile new --account me@mith.ro --config minimal remote
-	#      (the login)
-	#   2. mkdir ~/claude-remote && cd ~/claude-remote && claude-remote
+	# The always-on hosts: Claude Code Remote Control as a lingering user
+	# service in the claude-profile profile `rc` (account me@mith.ro), with a
+	# watchdog and an hourly refresh. What each unit does is in
+	# systemd/user/claude-remote-control@.service.
+	#
+	# Every host gets the unit files linked. A host is switched on by logging
+	# the profile in, which needs a person and a terminal, once:
+	#   1. claude-profile new rc
+	#      (the login, for me@mith.ro: the config `rc` names the account)
+	#   2. mkdir -p ~/claude-rc && cd ~/claude-rc && claude-rc
 	#      (theme, security notes, and trust for this empty directory), /exit
-	#   3. cd ~/claude-remote && CLAUDE_CONFIG_DIR=~/.claude-remote \
+	#   3. cd ~/claude-rc && CLAUDE_CONFIG_DIR=~/.claude-rc \
 	#        ~/.local/bin/claude remote-control --name NAME
 	#      answer y to "Enable Remote Control?", then Ctrl-C
-	#   4. systemctl --user enable --now claude-remote-control@NAME.service
-	# The unit stays down, without failing, until step 1 is done.
-	mkdir -p ~/.config/systemd/user
-	ln -sf "$RCFILES/systemd/user/claude-remote-control@.service" \
-		~/.config/systemd/user/claude-remote-control@.service
+	#   4. ./setup.sh claude_remote_control
+	# Step 4 (and every later run of this script) finds the login and enables
+	# the service and its two timers; they start at boot (linger, ssh_agent
+	# step). NAME is what the host is listed as on claude.ai: the name of an
+	# instance that is already enabled here, else the host's name without
+	# .mithis.com (ten64.welland). To switch a host off again:
+	#   systemctl --user disable --now 'claude-remote-control*@NAME.*'
+	local unit_dir=~/.config/systemd/user unit name=""
+	mkdir -p "$unit_dir"
+	for unit in claude-remote-control@.service \
+		claude-remote-control-watchdog@.service claude-remote-control-watchdog@.timer \
+		claude-remote-control-refresh@.service claude-remote-control-refresh@.timer; do
+		ln -sf "$RCFILES/systemd/user/$unit" "$unit_dir/$unit"
+	done
 	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload || true
+
+	if [ ! -f ~/.claude-rc/.credentials.json ]; then
+		echo "claude_remote_control: profile rc is not logged in here; units linked, nothing enabled (steps: see setup.sh)" >&2
+		return 0
+	fi
+	# Keep the name an instance already runs under: a new name would list the
+	# host twice on claude.ai.
+	for unit in "$unit_dir"/default.target.wants/claude-remote-control@*.service; do
+		if [ -L "$unit" ]; then
+			name=${unit##*/claude-remote-control@}
+			name=${name%.service}
+			break
+		fi
+	done
+	if [ -z "$name" ]; then
+		name=$(hostname -f)
+		name=${name%.mithis.com}
+	fi
+	mkdir -p ~/claude-rc
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now "claude-remote-control@$name.service" \
+		"claude-remote-control-watchdog@$name.timer" \
+		"claude-remote-control-refresh@$name.timer" ||
+		echo "claude_remote_control: enabling the units for $name failed; see systemctl --user status" >&2
 }
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage
