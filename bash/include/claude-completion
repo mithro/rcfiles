@@ -5,16 +5,11 @@
 # and each subcommand's --help. The same table is in go-claude-profile
 # (internal/cli/claude_table.go): bring both up to date together. That
 # package installs a completion for claude of its own, which also offers
-# session names after --resume; where it is installed, this file stands
-# aside.
+# session names after --resume. Where that is installed and bash-completion
+# is loaded to load it, this file hands claude over at the first Tab (see
+# _claude_completion); elsewhere it completes claude itself.
 
 [ -n "${BASH_VERSION-}" ] || return 0
-
-# go-claude-profile's completion for claude (loaded by bash-completion on the
-# first Tab) knows the same table and the sessions too: leave claude to it.
-if [ -r /usr/share/bash-completion/completions/claude ]; then
-    return 0
-fi
 
 # _claude_completion_spec PATH sets, in the caller's locals, what the
 # command PATH (its canonical subcommand names after claude, "" for claude
@@ -257,13 +252,16 @@ _claude_completion() {
     local IFS=$' \t\n'
     COMPREPLY=()
 
-    # A shell that read this file before go-claude-profile's package was
-    # installed: hand claude back, and 124 has bash ask again, so that
-    # bash-completion's loader picks up the package's file.
-    if [[ -r /usr/share/bash-completion/completions/claude ]]; then
+    # Where go-claude-profile's package is installed and bash-completion's
+    # loader is the default completion, hand claude over: 124 has bash ask
+    # again, and the loader picks up the package's file, which knows the
+    # sessions too. Without the loader nothing would load that file: go on.
+    if [[ ${COMP_WORDS[0]##*/} == claude && -r /usr/share/bash-completion/completions/claude ]]; then
         local specs
-        specs=$(complete -p)
-        if [[ $specs$'\n' == *" -F _claude_completion claude"$'\n'* ]]; then
+        specs=$(complete -p)$'\n'
+        if [[ $specs == *" -F _claude_completion claude"$'\n'* ]] &&
+            [[ $specs == *" -F _comp_complete_load -D"$'\n'* ||
+                $specs == *" -F _completion_loader -D"$'\n'* ]]; then
             complete -r claude
             return 124
         fi
