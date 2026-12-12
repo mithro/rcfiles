@@ -102,7 +102,7 @@ SETS = {
         "frontend-design@claude-plugins-official",
         "episodic-memory@superpowers-marketplace",
     },
-    # Coordinators, the always-on remote-control profile, quick questions.
+    # Coordinators, quick questions, and the base of `rc` below.
     "minimal": set(),
 }
 
@@ -144,6 +144,16 @@ PROJECTS = {
     "xray": {"base": "code", "plugins": [], "marketplaces": {}},
     # The evampire project (~/github/mithro/evampire).
     "evampire": {"base": "code", "plugins": [], "marketplaces": {}},
+    # Not a project: the profile the always-on Remote Control server runs in
+    # (systemd/user/claude-remote-control@.service). `claude-profile new rc`
+    # makes it from this config and logs it in to this account, and the
+    # hourly `claude-profile remote refresh` brings it back to it.
+    "rc": {
+        "base": "minimal",
+        "account": "me@mith.ro",
+        "plugins": [],
+        "marketplaces": {},
+    },
 }
 
 # Switched on in ~/.claude (the full set, for working on Claude Code itself)
