@@ -1104,7 +1104,7 @@ function claude_remote_control {
 		fi
 	done
 	if [ -z "$name" ]; then
-		name=$(hostname -f)
+		name=$(hostname -f || hostname)
 		name=${name%.mithis.com}
 	fi
 	mkdir -p ~/claude-rc
@@ -1112,6 +1112,14 @@ function claude_remote_control {
 		"claude-remote-control-watchdog@$name.timer" \
 		"claude-remote-control-refresh@$name.timer" ||
 		echo "claude_remote_control: enabling the units for $name failed; see systemctl --user status" >&2
+	# The two timers' services skip themselves, silently, where claude-profile
+	# has no `remote` command yet (ExecCondition in the units): say so here.
+	if ! claude-profile help | grep -q "^  remote "; then
+		echo "claude_remote_control: WARNING: this claude-profile has no 'remote' command; the watchdog and refresh do nothing until it is upgraded (./setup.sh claude_profile)" >&2
+	fi
+	# A server that is already running keeps the unit it was started from
+	# until its next restart; it is not restarted here (that ends its
+	# sessions). The refresh restarts it when it next needs to.
 }
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage
