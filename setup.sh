@@ -1039,6 +1039,10 @@ function tmux_saver {
 	fi
 }
 
+# The oldest claude-profile whose `remote watchdog` and `remote refresh` the
+# Remote Control timers may run; also in the two units' ExecCondition.
+CLAUDE_PROFILE_REMOTE_MIN=0.0.post777
+
 function claude_remote_control {
 	# The always-on hosts: Claude Code Remote Control as a lingering user
 	# service in the claude-profile profile `rc` (account me@mith.ro), with a
@@ -1113,9 +1117,14 @@ function claude_remote_control {
 		"claude-remote-control-refresh@$name.timer" ||
 		echo "claude_remote_control: enabling the units for $name failed; see systemctl --user status" >&2
 	# The two timers' services skip themselves, silently, where claude-profile
-	# has no `remote` command yet (ExecCondition in the units): say so here.
-	if ! claude-profile help | grep -q "^  remote "; then
-		echo "claude_remote_control: WARNING: this claude-profile has no 'remote' command; the watchdog and refresh do nothing until it is upgraded (./setup.sh claude_profile)" >&2
+	# is missing or older than CLAUDE_PROFILE_REMOTE_MIN (ExecCondition in the
+	# units, which carry the same number and the reason for it): say so here.
+	local have=""
+	if [ -x /usr/bin/claude-profile ]; then
+		have=$(/usr/bin/claude-profile version | cut -d" " -f2)
+	fi
+	if ! dpkg --compare-versions "$have" ge "$CLAUDE_PROFILE_REMOTE_MIN"; then
+		echo "claude_remote_control: WARNING: claude-profile is ${have:-not installed} and the watchdog and refresh need $CLAUDE_PROFILE_REMOTE_MIN or newer; they do nothing until it is upgraded (./setup.sh claude_profile)" >&2
 	fi
 	# A server that is already running keeps the unit it was started from
 	# until its next restart; it is not restarted here (that ends its
