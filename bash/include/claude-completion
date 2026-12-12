@@ -234,13 +234,24 @@ _claude_completion_values() {
 }
 
 # _claude_completion_redirect WORD succeeds if WORD is a redirection: an
-# operator (>, >>, <, <>, >|, &>, &>>, with or without a file descriptor
-# number before it), and the file after it if it is in the same word. It
-# sets, in the caller's locals, redirect_file to that file ("" if none).
+# operator, with or without a file descriptor number before it, and what it
+# takes if that is in the same word. It sets, in the caller's locals,
+# redirect_op to the operator and redirect_file to what follows it ("" if
+# nothing does). It uses no =~, which would set BASH_REMATCH in the shell.
 _claude_completion_redirect() {
-    local re='^([0-9]*|&)(>>|<>|>\||<|>)(.*)$'
-    [[ $1 =~ $re ]] || return 1
-    redirect_file=${BASH_REMATCH[3]}
+    local rest=${1#"${1%%[!0-9]*}"}
+    if [[ $1 == "&>"* ]]; then
+        rest=${1#"&"}
+    fi
+    case $rest in
+    ">>"*) redirect_op=">>" ;;
+    "<>"*) redirect_op="<>" ;;
+    ">|"*) redirect_op=">|" ;;
+    "<"*) redirect_op="<" ;;
+    ">"*) redirect_op=">" ;;
+    *) return 1 ;;
+    esac
+    redirect_file=${rest#"$redirect_op"}
 }
 
 # _claude_completion reads the line as Claude's parser (commander) does:
@@ -269,16 +280,26 @@ _claude_completion() {
 
     # bash splits --flag=value into --flag, = and value: put them together
     # again. split is 1 when the word being completed was split so: readline
-    # then replaces only what follows the =.
-    local -a words=()
-    local i n split=0
+    # then replaces only what follows the =. glued[n] is 1 when nothing
+    # stands between words[n] and the word before it on the line.
+    local -a words=() glued=()
+    local i n split=0 line=${COMP_LINE-} gap joined
     for ((i = 0; i <= COMP_CWORD && i < ${#COMP_WORDS[@]}; i++)); do
         n=${#words[@]}
+        gap=${line%%[![:space:]]*}
+        line=${line#"$gap"}
+        joined=0
+        if [[ -z $gap && -n $line && $line == "${COMP_WORDS[i]}"* ]]; then
+            joined=1
+        fi
+        line=${line#"${COMP_WORDS[i]}"}
         if [[ ${COMP_WORDS[i]} == "=" ]] && ((n > 1)) && [[ ${words[n - 1]} == -?* ]]; then
             words[n - 1]+="="
             if ((i < COMP_CWORD)); then
                 ((i += 1))
                 words[n - 1]+=${COMP_WORDS[i]}
+                line=${line#"${line%%[![:space:]]*}"}
+                line=${line#"${COMP_WORDS[i]}"}
             fi
             if ((i == COMP_CWORD)); then
                 split=1
@@ -286,6 +307,7 @@ _claude_completion() {
             continue
         fi
         words+=("${COMP_WORDS[i]}")
+        glued+=("$joined")
     done
     local cword=$((${#words[@]} - 1))
     local cur=${words[cword]}
@@ -294,19 +316,24 @@ _claude_completion() {
     _claude_completion_spec "$path"
     # pos counts the command's positional words; pending is the value of
     # the flag just before; many that of a flag whose values may go on.
-    local pos=0 dashdash=0 pending="" many="" w s name redirect_file
+    # target is the redirection operator that the last word belongs to.
+    local pos=0 dashdash=0 pending="" many="" w s name
+    local redirect_op redirect_file target=""
     for ((i = 1; i < cword; i++)); do
         w=${words[i]}
-        # A redirection is the shell's, not Claude's: pass over it and its
-        # file. bash splits 2>file into 2, > and file: the 2 goes with it.
+        # A redirection is the shell's, not Claude's: pass over it and what
+        # it takes. bash splits 2>file into 2, > and file: the 2 goes with
+        # the operator it touches.
         if _claude_completion_redirect "$w"; then
             if [[ -z $redirect_file ]]; then
                 ((i += 1))
+                if ((i == cword)); then
+                    target=$redirect_op
+                fi
             fi
             continue
         fi
-        if [[ $w =~ ^[0-9]+$ ]] && _claude_completion_redirect "${words[i + 1]}" &&
-            [[ ${COMP_LINE-} == *"$w${words[i + 1]}"* ]]; then
+        if [[ $w != *[!0-9]* ]] && ((glued[i + 1])) && _claude_completion_redirect "${words[i + 1]}"; then
             continue
         fi
         if [[ -n $pending ]]; then
@@ -356,17 +383,16 @@ _claude_completion() {
     # The file of a redirection. bash makes the operator a word of its own,
     # and readline replaces only what follows it; where bash did not split
     # it off (>file), the operator stays in front.
+    if [[ -n $target ]]; then
+        _claude_completion_values file "" "$cur"
+        return 0
+    fi
     if _claude_completion_redirect "$cur"; then
         if [[ -z $redirect_file ]]; then
             _claude_completion_values file "" ""
         else
             _claude_completion_values file "${cur%"$redirect_file"}" "$redirect_file"
         fi
-        return 0
-    fi
-    if ((cword > 1)) && _claude_completion_redirect "${words[cword - 1]}" &&
-        [[ -z $redirect_file ]]; then
-        _claude_completion_values file "" "$cur"
         return 0
     fi
     # The value of the flag before.
