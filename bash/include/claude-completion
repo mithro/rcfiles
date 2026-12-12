@@ -1,8 +1,19 @@
 # Bash completion for Claude Code CLI
 # Provides tab completion for CLI flags, subcommands, and option values.
+#
+# The lists are Claude Code 2.1.346's, kept by hand. The same lists are in
+# go-claude-profile (internal/cli/claude_table.go), whose package ships a
+# completion for `claude` that also completes session names after --resume;
+# where that package's file is installed, it is used instead of this one.
 
-# Guard: only load if bash completion is available and claude exists
+# Guard: only load if bash completion is available
 if ! type complete >/dev/null 2>&1; then
+    return 0
+fi
+
+# go-claude-profile's completion for claude (loaded by bash-completion on the
+# first Tab) knows the same lists and the sessions too: leave claude to it.
+if [ -r /usr/share/bash-completion/completions/claude ]; then
     return 0
 fi
 
@@ -13,50 +24,72 @@ _claude_completion() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     # Top-level subcommands
-    local subcommands="agents auth doctor install mcp plugin setup-token update upgrade"
+    local subcommands="accept-program agents attach auth auto-mode doctor gateway import install kill logs mcp plugin plugins purge respawn rm setup-token stop ultrareview update upgrade"
 
     # Top-level options (long form)
     local options="
         --add-dir
         --agent
         --agents
+        --allow-account-switch
         --allow-dangerously-skip-permissions
         --allowedTools --allowed-tools
         --append-system-prompt
+        --autocompact
+        --ax-screen-reader
+        --bg --background
+        --bare
         --betas
+        --brief
         --chrome
+        --cloud
         --continue
         --dangerously-skip-permissions
         --debug
         --debug-file
+        --desktop
         --disable-slash-commands
         --disallowedTools --disallowed-tools
         --effort
+        --environment
+        --exclude-dynamic-system-prompt-sections
         --fallback-model
         --file
         --fork-session
+        --forward-subagent-text
         --from-pr
         --help
         --ide
+        --include-hook-events
         --include-partial-messages
         --input-format
         --json-schema
         --max-budget-usd
         --mcp-config
         --model
+        --name
         --no-chrome
         --no-session-persistence
         --output-format
         --permission-mode
+        --permission-prompts
         --plugin-dir
+        --plugin-url
         --print
+        --prompt-suggestions
+        --remote-control
+        --remote-control-session-name-prefix
         --replay-user-messages
+        --restricted
         --resume
+        --safe-mode
         --session-id
         --setting-sources
         --settings
         --strict-mcp-config
         --system-prompt
+        --system-prompt-snapshot
+        --teleport
         --tmux
         --tools
         --verbose
@@ -65,16 +98,16 @@ _claude_completion() {
     "
 
     # Short options
-    local short_options="-c -d -h -p -r -v -w"
+    local short_options="-c -d -h -n -p -r -v -w"
 
     # Complete option values based on previous word
     case "$prev" in
         --model|--fallback-model)
-            COMPREPLY=( $(compgen -W "sonnet opus haiku claude-sonnet-4-6 claude-opus-4-6 claude-haiku-4-5-20251001" -- "$cur") )
+            COMPREPLY=( $(compgen -W "sonnet opus haiku fable claude-fable-5-2 claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5" -- "$cur") )
             return 0
             ;;
         --permission-mode)
-            COMPREPLY=( $(compgen -W "acceptEdits bypassPermissions default dontAsk plan" -- "$cur") )
+            COMPREPLY=( $(compgen -W "acceptEdits auto bypassPermissions manual dontAsk plan" -- "$cur") )
             return 0
             ;;
         --output-format)
@@ -86,7 +119,23 @@ _claude_completion() {
             return 0
             ;;
         --effort)
-            COMPREPLY=( $(compgen -W "low medium high" -- "$cur") )
+            COMPREPLY=( $(compgen -W "low medium high xhigh max" -- "$cur") )
+            return 0
+            ;;
+        --permission-prompts)
+            COMPREPLY=( $(compgen -W "host none" -- "$cur") )
+            return 0
+            ;;
+        --system-prompt-snapshot)
+            COMPREPLY=( $(compgen -W "on off" -- "$cur") )
+            return 0
+            ;;
+        --prompt-suggestions)
+            COMPREPLY=( $(compgen -W "true false" -- "$cur") )
+            return 0
+            ;;
+        --autocompact)
+            COMPREPLY=( $(compgen -W "auto" -- "$cur") )
             return 0
             ;;
         --debug-file|--settings|--mcp-config|--plugin-dir)
@@ -111,7 +160,7 @@ _claude_completion() {
     local i
     for (( i=1; i < COMP_CWORD; i++ )); do
         case "${COMP_WORDS[i]}" in
-            agents|auth|doctor|install|mcp|plugin|setup-token|update|upgrade)
+            accept-program|agents|attach|auth|auto-mode|doctor|gateway|import|install|kill|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|ultrareview|update|upgrade)
                 subcmd="${COMP_WORDS[i]}"
                 subcmd_idx=$i
                 break
@@ -119,59 +168,109 @@ _claude_completion() {
         esac
     done
 
+    # The word after the subcommand that is one of the given words, if any
+    _claude_completion_sub() {
+        local j
+        for (( j=subcmd_idx+1; j < COMP_CWORD; j++ )); do
+            case " $1 " in
+                *" ${COMP_WORDS[j]} "*)
+                    echo "${COMP_WORDS[j]}"
+                    return 0
+                    ;;
+            esac
+        done
+    }
+
     # Subcommand-specific completions
     case "$subcmd" in
         mcp)
-            local mcp_subcmd=""
-            for (( i=subcmd_idx+1; i < COMP_CWORD; i++ )); do
-                case "${COMP_WORDS[i]}" in
-                    add|add-from-claude-desktop|add-json|get|list|remove|reset-project-choices|serve)
-                        mcp_subcmd="${COMP_WORDS[i]}"
-                        break
-                        ;;
-                esac
-            done
-            if [ -z "$mcp_subcmd" ]; then
-                COMPREPLY=( $(compgen -W "add add-from-claude-desktop add-json get list remove reset-project-choices serve" -- "$cur") )
-            else
-                case "$mcp_subcmd" in
-                    add)
-                        COMPREPLY=( $(compgen -W "--transport -e -s --scope --help" -- "$cur") )
-                        ;;
-                    add-json|add-from-claude-desktop|remove)
-                        COMPREPLY=( $(compgen -W "-s --scope --help" -- "$cur") )
-                        ;;
-                esac
-            fi
+            local mcp_words="add add-from-claude-desktop add-json get help list login logout remove reset-project-choices serve"
+            local mcp_subcmd
+            mcp_subcmd="$(_claude_completion_sub "$mcp_words")"
+            case "$prev" in
+                -t|--transport)
+                    COMPREPLY=( $(compgen -W "stdio sse http" -- "$cur") )
+                    return 0
+                    ;;
+                -s|--scope)
+                    COMPREPLY=( $(compgen -W "local user project" -- "$cur") )
+                    return 0
+                    ;;
+            esac
+            case "$mcp_subcmd" in
+                "")
+                    COMPREPLY=( $(compgen -W "$mcp_words" -- "$cur") )
+                    ;;
+                add)
+                    COMPREPLY=( $(compgen -W "--callback-port --client-id --client-secret -e --env -H --header -h --help -s --scope -t --transport --web" -- "$cur") )
+                    ;;
+                add-json)
+                    COMPREPLY=( $(compgen -W "--client-secret -s --scope --help" -- "$cur") )
+                    ;;
+                add-from-claude-desktop|remove)
+                    COMPREPLY=( $(compgen -W "-s --scope --help" -- "$cur") )
+                    ;;
+                login)
+                    COMPREPLY=( $(compgen -W "--no-browser --help" -- "$cur") )
+                    ;;
+                serve)
+                    COMPREPLY=( $(compgen -W "-d --debug --verbose --help" -- "$cur") )
+                    ;;
+            esac
             return 0
             ;;
         auth)
-            local auth_subcmd=""
-            for (( i=subcmd_idx+1; i < COMP_CWORD; i++ )); do
-                case "${COMP_WORDS[i]}" in
-                    login|logout|status)
-                        auth_subcmd="${COMP_WORDS[i]}"
-                        break
-                        ;;
-                esac
-            done
-            if [ -z "$auth_subcmd" ]; then
-                COMPREPLY=( $(compgen -W "login logout status" -- "$cur") )
-            fi
+            local auth_subcmd
+            auth_subcmd="$(_claude_completion_sub "help login logout status")"
+            case "$auth_subcmd" in
+                "")
+                    COMPREPLY=( $(compgen -W "help login logout status" -- "$cur") )
+                    ;;
+                login)
+                    COMPREPLY=( $(compgen -W "--claudeai --console --email --sso --help" -- "$cur") )
+                    ;;
+                status)
+                    COMPREPLY=( $(compgen -W "--json --text --help" -- "$cur") )
+                    ;;
+            esac
             return 0
             ;;
-        plugin)
-            local plugin_subcmd=""
-            for (( i=subcmd_idx+1; i < COMP_CWORD; i++ )); do
-                case "${COMP_WORDS[i]}" in
-                    disable|enable|install|list|marketplace|uninstall|remove|update|validate)
-                        plugin_subcmd="${COMP_WORDS[i]}"
-                        break
-                        ;;
-                esac
-            done
-            if [ -z "$plugin_subcmd" ]; then
-                COMPREPLY=( $(compgen -W "disable enable install list marketplace uninstall remove update validate" -- "$cur") )
+        plugin|plugins)
+            local plugin_words="autoremove configure details disable enable eval help i init install list marketplace new prune remove restore-set-aside tag test uninstall update validate"
+            local plugin_subcmd
+            plugin_subcmd="$(_claude_completion_sub "$plugin_words")"
+            case "$prev" in
+                -s|--scope)
+                    if [ "$plugin_subcmd" = update ]; then
+                        COMPREPLY=( $(compgen -W "user project local managed" -- "$cur") )
+                    else
+                        COMPREPLY=( $(compgen -W "user project local" -- "$cur") )
+                    fi
+                    return 0
+                    ;;
+            esac
+            case "$plugin_subcmd" in
+                "")
+                    COMPREPLY=( $(compgen -W "$plugin_words" -- "$cur") )
+                    ;;
+                marketplace)
+                    local mp_words="add help list remove rm update"
+                    local mp_subcmd="" j
+                    for (( j=subcmd_idx+2; j < COMP_CWORD; j++ )); do
+                        case " $mp_words " in
+                            *" ${COMP_WORDS[j]} "*) mp_subcmd="${COMP_WORDS[j]}"; break ;;
+                        esac
+                    done
+                    if [ -z "$mp_subcmd" ]; then
+                        COMPREPLY=( $(compgen -W "$mp_words" -- "$cur") )
+                    fi
+                    ;;
+            esac
+            return 0
+            ;;
+        auto-mode)
+            if [ -z "$(_claude_completion_sub "config critique defaults help reset")" ]; then
+                COMPREPLY=( $(compgen -W "config critique defaults help reset" -- "$cur") )
             fi
             return 0
             ;;
@@ -183,8 +282,58 @@ _claude_completion() {
             fi
             return 0
             ;;
-        agents|doctor|setup-token|update|upgrade)
-            # These have no further subcommands
+        import)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--dry-run --yes --help" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "codex gemini cursor" -- "$cur") )
+            fi
+            return 0
+            ;;
+        purge)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--all --dry-run -i --interactive -y --yes --help" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -d -- "$cur") )
+            fi
+            return 0
+            ;;
+        gateway)
+            case "$prev" in
+                --config)
+                    COMPREPLY=( $(compgen -f -- "$cur") )
+                    ;;
+                *)
+                    COMPREPLY=( $(compgen -W "--check --config --help" -- "$cur") )
+                    ;;
+            esac
+            return 0
+            ;;
+        agents)
+            COMPREPLY=( $(compgen -W "--add-dir --agent --all --allow-dangerously-skip-permissions --cwd --dangerously-skip-permissions --effort --json --mcp-config --model --permission-mode --plugin-dir --restricted --setting-sources --settings --strict-mcp-config --help" -- "$cur") )
+            return 0
+            ;;
+        ultrareview)
+            COMPREPLY=( $(compgen -W "--json --no-post --post --timeout --trust-workspace --help" -- "$cur") )
+            return 0
+            ;;
+        rm)
+            COMPREPLY=( $(compgen -W "--discard-unpushed --force-remove-worktree --help" -- "$cur") )
+            return 0
+            ;;
+        respawn)
+            COMPREPLY=( $(compgen -W "--all --help" -- "$cur") )
+            return 0
+            ;;
+        accept-program)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        attach|doctor|kill|logs|setup-token|stop|update|upgrade)
+            # These take no flags but --help
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
+            fi
             return 0
             ;;
     esac
