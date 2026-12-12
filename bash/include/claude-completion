@@ -24,7 +24,8 @@ fi
 #          joined by |. VALUE is what the value names: text (anything:
 #          nothing is offered), file, dir, or a word list of
 #          _claude_completion_list; then :opt if the value may be left out,
-#          or :many if more values may follow it (<values...>);
+#          :many if more values may follow it (<values...>), or :eq if it
+#          is given only as --flag=VALUE;
 #   args   what its positional arguments name, in order, as VALUE does.
 _claude_completion_spec() {
     subs= flags= args=
@@ -52,14 +53,15 @@ _claude_completion_spec() {
             --output-format=output-formats --permission-mode=permission-modes
             --permission-prompts=permission-prompts --plugin-dir=file
             --plugin-url=text -p|--print
-            --prompt-suggestions=prompt-suggestions:opt
+            --prompt-suggestions=booleans:opt
             --remote-control=text:opt
             --remote-control-session-name-prefix=text
             --replay-user-messages --restricted -r|--resume=text:opt
             --safe-mode --session-id=text --setting-sources=setting-sources
             --settings=file --strict-mcp-config --system-prompt=text
-            --system-prompt-snapshot=on-off --teleport=text:opt --tmux
-            --tools=text:many --verbose -v|--version -w|--worktree=text:opt"
+            --system-prompt-snapshot=on-off --teleport=text:opt
+            --tmux=tmux:eq --tools=text:many --verbose -v|--version
+            -w|--worktree=text:opt"
         args="text" # the prompt
         ;;
     accept-program) args="file" ;;
@@ -163,6 +165,7 @@ _claude_completion_list() {
     case $1 in
     ablations) list="none with-without" ;;
     autocompact) list="auto" ;;
+    booleans) list="true false 1 0 yes no on off" ;;
     channels) list="stable latest" ;;
     efforts) list="low medium high xhigh max" ;;
     gateway-checks) list="config" ;;
@@ -181,10 +184,10 @@ _claude_completion_list() {
     plugin-parts) list="skills agents hooks mcp lsp output-style channel" ;;
     plugin-scopes) list="user project local" ;;
     plugin-update-scopes) list="user project local managed" ;;
-    prompt-suggestions) list="true false" ;;
     setting-sources)
         list="user project local user,project user,project,local project,local"
         ;;
+    tmux) list="classic" ;;
     transports) list="stdio sse http" ;;
     validate-profiles) list="directory" ;;
     *) list= ;;
@@ -294,7 +297,7 @@ _claude_completion() {
         fi
         if [[ $w == -?* ]]; then
             many=
-            if _claude_completion_flag "${w%%=*}" && [[ -n $value && $w != *=* ]]; then
+            if _claude_completion_flag "${w%%=*}" && [[ -n $value && $w != *=* && $value != *:eq ]]; then
                 pending=$value
             fi
             continue
