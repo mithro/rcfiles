@@ -1060,7 +1060,22 @@ function claude_remote_control {
 	# step). NAME is what the host is listed as on claude.ai: the name of an
 	# instance that is already enabled here, else the host's name without
 	# .mithis.com (ten64.welland). To switch a host off again:
-	#   systemctl --user disable --now 'claude-remote-control*@NAME.*'
+	#   systemctl --user disable --now claude-remote-control@NAME.service \
+	#     claude-remote-control-watchdog@NAME.timer \
+	#     claude-remote-control-refresh@NAME.timer
+	#
+	# A host set up before December 2026 runs the server in the profile
+	# `remote` (~/.claude-remote, ~/claude-remote). The unit no longer starts
+	# there, so such a host is moved by hand, keeping its login (this stops
+	# the server and every session and job started from it):
+	#   systemctl --user stop claude-remote-control@NAME.service
+	#   mv ~/.claude-remote ~/.claude-rc && mv ~/claude-remote ~/claude-rc
+	#   in ~/.claude-rc/.claude.json, rename the `projects` key
+	#     /home/USER/claude-remote to /home/USER/claude-rc (the trust answer)
+	#   in ~/.config/claude-profile/config.json, rename profiles.remote to
+	#     profiles.rc
+	#   claude-profile apply --config rc rc && claude-profile setup install
+	#   ./setup.sh claude_remote_control
 	local unit_dir=~/.config/systemd/user unit name=""
 	mkdir -p "$unit_dir"
 	for unit in claude-remote-control@.service \
@@ -1072,6 +1087,10 @@ function claude_remote_control {
 
 	if [ ! -f ~/.claude-rc/.credentials.json ]; then
 		echo "claude_remote_control: profile rc is not logged in here; units linked, nothing enabled (steps: see setup.sh)" >&2
+		if [ -f ~/.claude-remote/.credentials.json ]; then
+			echo "claude_remote_control: WARNING: this host still has the old profile 'remote'." >&2
+			echo "claude_remote_control: WARNING: a server that is running keeps running, unwatched, and will NOT start again (not after a reboot either) until the profile is moved to 'rc': see the steps in setup.sh's claude_remote_control." >&2
+		fi
 		return 0
 	fi
 	# Keep the name an instance already runs under: a new name would list the
@@ -1092,6 +1111,12 @@ function claude_remote_control {
 		"claude-remote-control-watchdog@$name.timer" \
 		"claude-remote-control-refresh@$name.timer" ||
 		echo "claude_remote_control: enabling the units for $name failed; see systemctl --user status" >&2
+	# `enable --now` leaves a server that is already running as it is, and
+	# one started before the unit file last changed still runs the old one.
+	# It is not restarted here (that would end its sessions): say so.
+	if [ "$(XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user show --property=NeedDaemonReload --value "claude-remote-control@$name.service")" = yes ]; then
+		echo "claude_remote_control: claude-remote-control@$name.service changed on disk; run: systemctl --user daemon-reload" >&2
+	fi
 }
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage
