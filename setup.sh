@@ -1050,18 +1050,17 @@ function claude_remote_control {
 	# systemd/user/claude-remote-control@.service.
 	#
 	# Every host gets the unit files linked. A host is switched on by logging
-	# the profile in, which needs a person and a terminal, once:
+	# the profile in, which needs a person and a browser, once:
 	#   1. claude-profile new rc
 	#      (the login, for me@mith.ro: the config `rc` names the account)
-	#   2. mkdir -p ~/claude-rc && cd ~/claude-rc && claude-rc
-	#      (theme, security notes, and trust for this empty directory), /exit
-	#   3. cd ~/claude-rc && CLAUDE_CONFIG_DIR=~/.claude-rc \
-	#        ~/.local/bin/claude remote-control --name NAME
-	#      answer y to "Enable Remote Control?", then Ctrl-C
-	#   4. ./setup.sh claude_remote_control
-	# Step 4 (and every later run of this script) finds the login and enables
+	#   2. ./setup.sh claude_remote_control
+	# Step 2 (and every later run of this script) finds the login and enables
 	# the service and its two timers; they start at boot (linger, ssh_agent
-	# step). NAME is what the host is listed as on claude.ai: the name of an
+	# step). Nothing else is asked: the server has no terminal, so the two
+	# questions Claude Code would put to a person are answered below, for
+	# this profile only, whose whole purpose they are ("trust ~/claude-rc?",
+	# through the config's trusted_folders, and "Enable Remote Control?").
+	# NAME is what the host is listed as on claude.ai: the name of an
 	# instance that is already enabled here, else the host's name without
 	# .mithis.com (ten64.welland). To switch a host off again:
 	#   systemctl --user disable --now claude-remote-control@NAME.service \
@@ -1074,8 +1073,9 @@ function claude_remote_control {
 	# the server and every session and job started from it):
 	#   systemctl --user stop claude-remote-control@NAME.service
 	#   mv ~/.claude-remote ~/.claude-rc && mv ~/claude-remote ~/claude-rc
-	#   in ~/.claude-rc/.claude.json, rename the `projects` key
-	#     /home/USER/claude-remote to /home/USER/claude-rc (the trust answer)
+	#   in ~/.claude-rc/plugins/known_marketplaces.json and
+	#     installed_plugins.json, replace /home/USER/.claude-remote/ with
+	#     /home/USER/.claude-rc/ (else no plugin loads, the hooks included)
 	#   in ~/.config/claude-profile/config.json, rename profiles.remote to
 	#     profiles.rc
 	#   ./setup.sh claude_profile   (writes the config `rc` into config.json)
@@ -1111,7 +1111,24 @@ function claude_remote_control {
 		name=$(hostname -f || hostname)
 		name=${name%.mithis.com}
 	fi
+	# The server's working directory, trusted by the config `rc`: apply
+	# records that in the profile (as the hourly refresh does).
 	mkdir -p ~/claude-rc
+	claude-profile apply rc ||
+		echo "claude_remote_control: claude-profile apply rc failed; the server will not start while ~/claude-rc is not trusted" >&2
+	# "Enable Remote Control?" is asked once per profile, and without the
+	# answer the server only waits for one. Claude Code (2.1.346) keeps it as
+	# remoteDialogSeen in the profile's .claude.json and has no command for
+	# it. Written only while it is missing, which is before the server's
+	# first start, so nothing else is writing the file.
+	local global=~/.claude-rc/.claude.json
+	if [ -f "$global" ] && [ "$(jq -r '.remoteDialogSeen // false' "$global")" != true ]; then
+		if (umask 077 && jq '.remoteDialogSeen = true' "$global" > "$global.rcfiles-new"); then
+			mv "$global.rcfiles-new" "$global"
+		else
+			echo "claude_remote_control: could not record the Remote Control answer in $global" >&2
+		fi
+	fi
 	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now "claude-remote-control@$name.service" \
 		"claude-remote-control-watchdog@$name.timer" \
 		"claude-remote-control-refresh@$name.timer" ||
