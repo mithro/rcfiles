@@ -1053,7 +1053,9 @@ function claude_remote_control {
 	# the profile in, which needs a person and a browser, once:
 	#   1. claude-profile new rc
 	#      (the login, for me@mith.ro: the config `rc` names the account)
-	#   2. ./setup.sh claude_remote_control
+	#   2. ./setup.sh claude_profile claude_remote_control
+	#      (claude_profile first: it writes the config `rc`, with the trust of
+	#      ~/claude-rc, that the second step applies)
 	# Step 2 (and every later run of this script) finds the login and enables
 	# the service and its two timers; they start at boot (linger, ssh_agent
 	# step). Nothing else is asked: the server has no terminal, so the two
