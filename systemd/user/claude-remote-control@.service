@@ -1,7 +1,8 @@
 # Claude Code Remote Control server for the always-on hosts: lets Claude on
 # the web, in the desktop app and on other machines (same claude.ai account)
-# start and drive sessions on this one. The instance name is the name the
-# host is listed under, e.g. claude-remote-control@big-storage.service.
+# start and drive sessions on this one. The instance name is the host's:
+# claude-remote-control@big-storage.service is listed on claude.ai as
+# "big-storage remote control".
 #
 # It runs in the claude-profile profile `rc` (~/.claude-rc, account
 # me@mith.ro, config `rc`), in ~/claude-rc, an empty directory of its own, so
@@ -39,7 +40,7 @@ WorkingDirectory=%h/claude-rc
 Environment=CLAUDE_CONFIG_DIR=%h/.claude-rc
 Environment=CLAUDE_PROFILE=rc
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/claude remote-control --name %i
+ExecStart=%h/.local/bin/claude remote-control --name "%i remote control"
 Restart=always
 RestartSec=30
 

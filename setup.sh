@@ -1062,9 +1062,9 @@ function claude_remote_control {
 	# questions Claude Code would put to a person are answered below, for
 	# this profile only, whose whole purpose they are ("trust ~/claude-rc?",
 	# through the config's trusted_folders, and "Enable Remote Control?").
-	# NAME is what the host is listed as on claude.ai: the name of an
-	# instance that is already enabled here, else the host's name without
-	# .mithis.com (ten64.welland). To switch a host off again:
+	# NAME is the host's name, listed on claude.ai as "NAME remote control":
+	# the name of an instance that is already enabled here, else the host's
+	# name without .mithis.com (ten64.welland). To switch a host off again:
 	#   systemctl --user disable --now claude-remote-control@NAME.service \
 	#     claude-remote-control-watchdog@NAME.timer \
 	#     claude-remote-control-refresh@NAME.timer
