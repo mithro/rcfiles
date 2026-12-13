@@ -147,12 +147,15 @@ PROJECTS = {
     # Not a project: the profile the always-on Remote Control server runs in
     # (systemd/user/claude-remote-control@.service). `claude-profile new rc`
     # makes it from this config and logs it in to this account, and the
-    # hourly `claude-profile remote refresh` brings it back to it.
+    # hourly `claude-profile remote refresh` brings it back to it. The server
+    # has no terminal to ask "trust this folder?" on, so its (empty) working
+    # directory is trusted here.
     "rc": {
         "base": "minimal",
         "account": "me@mith.ro",
         "plugins": [],
         "marketplaces": {},
+        "trusted_folders": ["~/claude-rc"],
     },
 }
 
@@ -210,6 +213,8 @@ def build_configs(enabled_plugins):
         }
         if "account" in project:
             configs[name]["account"] = project["account"]
+        if "trusted_folders" in project:
+            configs[name]["trusted_folders"] = list(project["trusted_folders"])
     return configs
 
 
