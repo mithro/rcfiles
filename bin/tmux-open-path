@@ -143,9 +143,12 @@ def install():
     where = "--pane=#{pane_id} --x=#{mouse_x} --y=#{mouse_y}"
     opener = f"{script} --open --client=#{{q:client_name}} {where}"
     bindings = (
+        # A release that lands in the popup never reaches the binding below
+        # and leaves the option set, so each press starts by clearing it.
         (
             "C-MouseDown1Pane",
-            ["if-shell", "-t", "=", f"{script} --check {where}"]
+            ["set-option", "-gu", HANDLED, r"\;"]
+            + ["if-shell", "-t", "=", f"{script} --check {where}"]
             + [f'set-option -g {HANDLED} 1 ; run-shell -t = "{opener}"']
             + ["send-keys -M"],
         ),

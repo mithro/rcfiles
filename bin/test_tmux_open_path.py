@@ -242,9 +242,11 @@ with open(sys.argv[1], "ab", buffering=0) as log:
         log.write(os.read(fd, 1024))
 """
 
-# Exits non-zero, as vim does after :cq.
+# Stays open for a moment, as an editor does, so the button is released while
+# the popup is up. Exits non-zero, as vim does after :cq.
 STUB_EDITOR = """#!/bin/sh
 printf '%s\\0' "$PWD" "$@" > "$STUB_EDITOR_LOG"
+sleep 1
 exit 1
 """
 
@@ -368,9 +370,17 @@ def test_ctrl_click_in_a_real_tmux():
         assert got == want, f"editor ran with {got!r}, wanted {want!r}"
 
         # The editor exited 1; that must not leave an error screen in the pane.
-        t.drain(0.5)
+        t.drain(1.6)
         mode = t.tmux("display-message", "-p", "#{pane_in_mode}").strip()
         assert mode == "0", "a failing editor left the pane in a tmux mode"
+
+        # The click after a file was opened is an ordinary one again: the
+        # program gets its press and its release.
+        t.ctrl_click(8, 1)
+        t.drain(1.0)
+        app = Path(t.app_log).read_bytes()
+        got = (app.count(b"\x1b[<16;8;1M"), app.count(b"\x1b[<16;8;1m"))
+        assert got == (2, 2), f"presses and releases on row 1 were {got}: {app!r}"
 
         # Row 3: a path after a tab, column 20 on screen (SGR counts from 1).
         t.ctrl_click(23, 3)
@@ -378,7 +388,7 @@ def test_ctrl_click_in_a_real_tmux():
         want = [root, os.path.join(root, "notes.md")]
         assert got == want, f"editor ran with {got!r}, wanted {want!r}"
 
-        t.drain(0.5)
+        t.drain(1.6)
         app = Path(t.app_log).read_bytes()
         for event in (b";2M", b";2m", b";3M", b";3m"):
             assert event not in app, (
