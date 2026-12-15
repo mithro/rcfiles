@@ -40,6 +40,8 @@ This directory contains utility scripts that are symlinked to `~/bin/` during se
 - **`out`** - Output helper utility
 - **`login-terminals.py`** - Open the login kitty terminals: one attached to the local tmux, then (after loading `new_misc_key` into the ssh-agent if it is missing) one `ssh -A HOST` reconnect loop per host argument. Run from `~/.config/autostart/login-terminals.desktop`, which holds the host list; `--dry-run` prints the kitty commands
 
+Tests for things outside `bin/` also live here so `make test` finds them: `test_kitty_select_word.py` covers `kitty/select_word.py`, the kitty kitten that makes a double click leave out a word's trailing periods.
+
 ### Specialized Tools
 
 - **`recover-sqlite.py`** - Recover corrupted SQLite databases

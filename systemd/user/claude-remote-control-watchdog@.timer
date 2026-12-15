@@ -1,0 +1,13 @@
+[Unit]
+Description=Every 5 minutes: is Claude Code Remote Control as %i connected
+
+[Timer]
+# After boot the server needs a moment to log in and connect; two checks in
+# a row must find it disconnected before anything is restarted.
+OnStartupSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=claude-remote-control-watchdog@%i.service
+
+[Install]
+WantedBy=timers.target

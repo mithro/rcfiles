@@ -36,6 +36,9 @@ set -g @resurrect-capture-pane-contents 'on'
 #   ~claude-resume — the rewritten `~/bin/claude-resume <id>` command; the ~
 #                    makes resurrect substring-match it (it starts with an
 #                    absolute path, so a plain `claude` entry would never hit).
+#                    ~/bin/claude-resume is go-tmux-saver's (its `setup`
+#                    links it to the go-tmux-saver binary); rcfiles no longer
+#                    ships its own claude-resume script.
 #   "~sudo iotop"  — iotop runs under sudo, so the saved command is
 #                    `sudo iotop`; a plain `iotop` entry would never match.
 #                    Quoted for the space, ~ so flags still match. Restore

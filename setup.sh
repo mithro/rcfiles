@@ -566,6 +566,10 @@ function kitty_conf {
 	# (share_connections no) so the ssh() ControlPath policy stays in charge.
 	mkdir -p ~/.config/kitty
 	ln -sf "$RCFILES/kitty/ssh.conf" ~/.config/kitty/ssh.conf
+	# The select_word kitten: double click without the trailing period.
+	# kitty.conf is not managed here; the mouse_map lines that turn it on
+	# are in the kitten's docstring.
+	ln -sf "$RCFILES/kitty/select_word.py" ~/.config/kitty/select_word.py
 }
 
 function claude {
@@ -1039,23 +1043,115 @@ function tmux_saver {
 	fi
 }
 
+# The oldest claude-profile whose `remote watchdog` and `remote refresh` the
+# Remote Control timers may run; also in the two units' ExecCondition.
+CLAUDE_PROFILE_REMOTE_MIN=0.0.post777
+
 function claude_remote_control {
-	# The always-on hosts. Links the Claude Code Remote Control unit
-	# (systemd/user/claude-remote-control@.service); it starts nothing.
-	# Four steps need a person and a terminal, once per host:
-	#   1. claude-profile new --account me@mith.ro --config minimal remote
-	#      (the login)
-	#   2. mkdir ~/claude-remote && cd ~/claude-remote && claude-remote
-	#      (theme, security notes, and trust for this empty directory), /exit
-	#   3. cd ~/claude-remote && CLAUDE_CONFIG_DIR=~/.claude-remote \
-	#        ~/.local/bin/claude remote-control --name NAME
-	#      answer y to "Enable Remote Control?", then Ctrl-C
-	#   4. systemctl --user enable --now claude-remote-control@NAME.service
-	# The unit stays down, without failing, until step 1 is done.
-	mkdir -p ~/.config/systemd/user
-	ln -sf "$RCFILES/systemd/user/claude-remote-control@.service" \
-		~/.config/systemd/user/claude-remote-control@.service
+	# The always-on hosts: Claude Code Remote Control as a lingering user
+	# service in the claude-profile profile `rc` (account me@mith.ro), with a
+	# watchdog and an hourly refresh. What each unit does is in
+	# systemd/user/claude-remote-control@.service.
+	#
+	# Every host gets the unit files linked. A host is switched on by logging
+	# the profile in, which needs a person and a browser, once:
+	#   1. claude-profile new rc
+	#      (the login, for me@mith.ro: the config `rc` names the account)
+	#   2. ./setup.sh claude_profile claude_remote_control
+	#      (claude_profile first: it writes the config `rc`, with the trust of
+	#      ~/claude-rc, that the second step applies)
+	# Step 2 (and every later run of this script) finds the login and enables
+	# the service and its two timers; they start at boot (linger, ssh_agent
+	# step). Nothing else is asked: the server has no terminal, so the two
+	# questions Claude Code would put to a person are answered below, for
+	# this profile only, whose whole purpose they are ("trust ~/claude-rc?",
+	# through the config's trusted_folders, and "Enable Remote Control?").
+	# NAME is the host's name, listed on claude.ai as "NAME remote control":
+	# the name of an instance that is already enabled here, else the host's
+	# name without .mithis.com (ten64.welland). To switch a host off again:
+	#   systemctl --user disable --now claude-remote-control@NAME.service \
+	#     claude-remote-control-watchdog@NAME.timer \
+	#     claude-remote-control-refresh@NAME.timer
+	#
+	# A host set up before December 2026 runs the server in the profile
+	# `remote` (~/.claude-remote, ~/claude-remote). The unit no longer starts
+	# there, so such a host is moved by hand, keeping its login (this stops
+	# the server and every session and job started from it):
+	#   systemctl --user stop claude-remote-control@NAME.service
+	#   mv ~/.claude-remote ~/.claude-rc && mv ~/claude-remote ~/claude-rc
+	#   in ~/.claude-rc/plugins/known_marketplaces.json and
+	#     installed_plugins.json, replace /home/USER/.claude-remote/ with
+	#     /home/USER/.claude-rc/ (else no plugin loads, the hooks included)
+	#   in ~/.config/claude-profile/config.json, rename profiles.remote to
+	#     profiles.rc
+	#   ./setup.sh claude_profile   (writes the config `rc` into config.json)
+	#   claude-profile apply --config rc rc && claude-profile setup install
+	#   ./setup.sh claude_remote_control
+	local unit_dir=~/.config/systemd/user unit name=""
+	mkdir -p "$unit_dir"
+	for unit in claude-remote-control@.service \
+		claude-remote-control-watchdog@.service claude-remote-control-watchdog@.timer \
+		claude-remote-control-refresh@.service claude-remote-control-refresh@.timer; do
+		ln -sf "$RCFILES/systemd/user/$unit" "$unit_dir/$unit"
+	done
 	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user daemon-reload || true
+
+	if [ ! -f ~/.claude-rc/.credentials.json ]; then
+		echo "claude_remote_control: profile rc is not logged in here; units linked, nothing enabled (steps: see setup.sh)" >&2
+		if [ -f ~/.claude-remote/.credentials.json ]; then
+			echo "claude_remote_control: WARNING: this host still has the old profile 'remote'." >&2
+			echo "claude_remote_control: WARNING: a server that is running keeps running, unwatched, and will NOT start again (not after a reboot either) until the profile is moved to 'rc': see the steps in setup.sh's claude_remote_control." >&2
+		fi
+		return 0
+	fi
+	# Keep the name an instance already runs under: a new name would list the
+	# host twice on claude.ai.
+	for unit in "$unit_dir"/default.target.wants/claude-remote-control@*.service; do
+		if [ -L "$unit" ]; then
+			name=${unit##*/claude-remote-control@}
+			name=${name%.service}
+			break
+		fi
+	done
+	if [ -z "$name" ]; then
+		name=$(hostname -f || hostname)
+		name=${name%.mithis.com}
+	fi
+	# The server's working directory, trusted by the config `rc`: apply
+	# records that in the profile (as the hourly refresh does).
+	mkdir -p ~/claude-rc
+	claude-profile apply rc ||
+		echo "claude_remote_control: claude-profile apply rc failed; the server will not start while ~/claude-rc is not trusted" >&2
+	# "Enable Remote Control?" is asked once per profile, and without the
+	# answer the server only waits for one. Claude Code (2.1.346) keeps it as
+	# remoteDialogSeen in the profile's .claude.json and has no command for
+	# it. Written only while it is missing, which is before the server's
+	# first start, so nothing else is writing the file.
+	local global=~/.claude-rc/.claude.json
+	if [ -f "$global" ] && [ "$(jq -r '.remoteDialogSeen // false' "$global")" != true ]; then
+		if (umask 077 && jq '.remoteDialogSeen = true' "$global" > "$global.rcfiles-new"); then
+			mv "$global.rcfiles-new" "$global"
+		else
+			echo "claude_remote_control: could not record the Remote Control answer in $global" >&2
+		fi
+	fi
+	XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user enable --now "claude-remote-control@$name.service" \
+		"claude-remote-control-watchdog@$name.timer" \
+		"claude-remote-control-refresh@$name.timer" ||
+		echo "claude_remote_control: enabling the units for $name failed; see systemctl --user status" >&2
+	# The two timers' services skip themselves, silently, where claude-profile
+	# is missing or older than CLAUDE_PROFILE_REMOTE_MIN (ExecCondition in the
+	# units, which carry the same number and the reason for it): say so here.
+	local have=""
+	if [ -x /usr/bin/claude-profile ]; then
+		have=$(/usr/bin/claude-profile version | cut -d" " -f2)
+	fi
+	if ! dpkg --compare-versions "$have" ge "$CLAUDE_PROFILE_REMOTE_MIN"; then
+		echo "claude_remote_control: WARNING: claude-profile is ${have:-not installed} and the watchdog and refresh need $CLAUDE_PROFILE_REMOTE_MIN or newer; they do nothing until it is upgraded (./setup.sh claude_profile)" >&2
+	fi
+	# A server that is already running keeps the unit it was started from
+	# until its next restart; it is not restarted here (that ends its
+	# sessions). The refresh restarts it when it next needs to.
 }
 function claude_sessions_backup {
 	# All hosts. Hourly, never-deleting mirror of Claude Code session storage

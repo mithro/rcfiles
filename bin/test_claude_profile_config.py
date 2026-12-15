@@ -75,6 +75,7 @@ def main():
             f"{name}: its own plugins, their marketplaces and its account",
             config["plugins"] == project["plugins"]
             and config.get("account") == project.get("account")
+            and config.get("trusted_folders") == project.get("trusted_folders")
             and all(
                 plugin.split("@")[1] in config["settings"]["extraKnownMarketplaces"]
                 or plugin in config["settings"]["enabledPlugins"]
