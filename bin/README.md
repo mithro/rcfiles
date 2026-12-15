@@ -39,6 +39,8 @@ This directory contains utility scripts that are symlinked to `~/bin/` during se
 - **`fastcomplete`** - Fast bash completion helper
 - **`out`** - Output helper utility
 
+Tests for things outside `bin/` also live here so `make test` finds them: `test_kitty_select_word.py` covers `kitty/select_word.py`, the kitty kitten that makes a double click leave out a word's trailing periods.
+
 ### Specialized Tools
 
 - **`recover-sqlite.py`** - Recover corrupted SQLite databases

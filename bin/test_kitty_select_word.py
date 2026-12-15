@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""Tests for the kitty select_word kitten's choice of which cells to keep.
+"""Tests for the kitty select_word kitten.
 
 stdlib-only; run with:  uv run python bin/test_kitty_select_word.py
-The kitten itself only runs inside kitty; this covers its arithmetic.
+
+The unit tests cover the choice of which cells to keep. The integration test
+double-clicks in a real kitty on a private Xvfb display, so nothing appears on
+the desktop; it is skipped where kitty, Xvfb, xdotool or xclip is missing.
 """
 
 import importlib.util
+import json
 import os
+import shutil
+import subprocess
+import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KITTEN = os.path.join(os.path.dirname(HERE), "kitty", "select_word.py")
@@ -26,6 +34,9 @@ def case(name, fn):
         fn()
     except AssertionError as e:
         print(f"FAIL {name}: {e}")
+        return False
+    except Exception as e:  # noqa: BLE001 - report it; cleanup already ran
+        print(f"FAIL {name}: {e!r}")
         return False
     print(f"ok   {name}")
     return True
@@ -65,9 +76,119 @@ def test_hyperlink_flags_on_other_cells_are_not_the_selection():
     assert got == (3, 5), got
 
 
+# ------------------------------------------------------------- integration
+
+LINE = "notes.md. and src/a.py:7 then wait... v1.2.3. plain end."
+#       0         1         2         3         4         5
+#       0123456789012345678901234567890123456789012345678901234567
+CLICKS = [  # (column to double-click, shift held, selection wanted)
+    (2, False, "notes.md"),
+    (7, False, "notes.md"),
+    (15, False, "src/a.py"),
+    (31, False, "wait"),
+    (39, False, "v1.2.3"),
+    (47, False, "plain"),
+    (54, False, "end"),
+    (2, True, "notes.md"),
+    (47, True, "plain"),
+]
+
+
+def test_double_click_in_a_real_kitty():
+    missing = [p for p in ("kitty", "Xvfb", "xdotool", "xclip") if not shutil.which(p)]
+    if missing:
+        print(f"     ({', '.join(missing)} not installed: integration test skipped)")
+        return
+    tmp_root = os.path.join(os.path.dirname(HERE), "tmp")
+    os.makedirs(tmp_root, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=tmp_root)
+    sock = os.path.join(tmp, "kitty.sock")
+
+    # A display of its own: Xvfb picks a free number and reports it.
+    r, w = os.pipe()
+    xvfb = subprocess.Popen(
+        ["Xvfb", "-displayfd", str(w), "-screen", "0", "1280x800x24"]
+        + ["-nolisten", "tcp", "-ac"],
+        pass_fds=[w],
+        stderr=subprocess.DEVNULL,  # it complains about each display in use
+    )
+    os.close(w)
+    display = ":" + os.read(r, 16).decode().strip()
+    os.close(r)
+    kitty = None
+    try:
+        assert display not in (":", os.environ.get("DISPLAY")), display
+        unwanted = ("WAYLAND_DISPLAY", "XAUTHORITY", "KITTY_LISTEN_ON")
+        env = {k: v for k, v in os.environ.items() if k not in unwanted}
+        env["DISPLAY"] = display
+
+        def run(*cmd):
+            return subprocess.run(
+                cmd, env=env, capture_output=True, text=True, check=False
+            ).stdout
+
+        def remote(*args):
+            return run("kitty", "@", "--to", f"unix:{sock}", *args)
+
+        action = f"kitten {KITTEN}"
+        kitty = subprocess.Popen(
+            ["kitty", "--config", "NONE", "-o", "linux_display_server=x11"]
+            + ["-o", "allow_remote_control=yes", "--listen-on", f"unix:{sock}"]
+            + ["-o", f"mouse_map left doublepress ungrabbed {action}"]
+            + ["-o", f"mouse_map shift+left doublepress grabbed,ungrabbed {action}"]
+            + ["sh", "-c", f"printf '%s\\n' '{LINE}'; sleep 300"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 20
+        while not (os.path.exists(sock) and LINE in remote("get-text")):
+            assert time.time() < deadline, "kitty did not start on the Xvfb display"
+            time.sleep(0.1)
+
+        window = json.loads(remote("ls"))[0]["tabs"][0]["windows"][0]
+        xid = run("xdotool", "search", "--onlyvisible", "--class", "kitty").split()[0]
+        size = dict(
+            line.split("=")
+            for line in run("xdotool", "getwindowgeometry", "--shell", xid).split()
+        )
+        cell_w = int(size["WIDTH"]) / window["columns"]
+        cell_h = int(size["HEIGHT"]) / window["lines"]
+
+        def move_to(column, row):
+            x, y = int((column + 0.5) * cell_w), int((row + 0.5) * cell_h)
+            run("xdotool", "mousemove", "--window", xid, str(x), str(y))
+
+        for column, shift, want in CLICKS:
+            # A single click on an empty row clears the last selection; then
+            # wait out the double-click interval.
+            move_to(5, 3)
+            run("xdotool", "click", "1")
+            time.sleep(0.7)
+            move_to(column, 0)
+            if shift:
+                run("xdotool", "keydown", "shift")
+            run("xdotool", "click", "--repeat", "2", "--delay", "70", "1")
+            if shift:
+                run("xdotool", "keyup", "shift")
+            time.sleep(0.4)
+            selected = remote("get-text", "--extent", "selection").rstrip("\n")
+            primary = run("xclip", "-o", "-selection", "primary")
+            where = f"column {column}, shift={shift}"
+            assert selected == want, f"{where}: selected {selected!r}, not {want!r}"
+            assert primary == want, f"{where}: primary is {primary!r}, not {want!r}"
+    finally:
+        for process in (kitty, xvfb):
+            if process is not None:
+                process.terminate()
+                process.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     cases = [(n[5:], f) for n, f in globals().items() if n.startswith("test_")]
-    ok = all([case(n, f) for n, f in cases])
+    results = [case(n, f) for n, f in cases]  # run every case
+    ok = all(results)
     print("PASS" if ok else "FAILED")
     raise SystemExit(0 if ok else 1)
 

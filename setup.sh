@@ -566,6 +566,10 @@ function kitty_conf {
 	# (share_connections no) so the ssh() ControlPath policy stays in charge.
 	mkdir -p ~/.config/kitty
 	ln -sf "$RCFILES/kitty/ssh.conf" ~/.config/kitty/ssh.conf
+	# The select_word kitten: double click without the trailing period.
+	# kitty.conf is not managed here; the mouse_map lines that turn it on
+	# are in the kitten's docstring.
+	ln -sf "$RCFILES/kitty/select_word.py" ~/.config/kitty/select_word.py
 }
 
 function claude {
