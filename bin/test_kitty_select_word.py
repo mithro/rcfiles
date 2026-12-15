@@ -12,6 +12,7 @@ import is missing.
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -77,11 +78,21 @@ def test_hyperlink_flags_on_other_cells_are_not_the_selection():
     assert got == (3, 5), got
 
 
-def test_a_path_ending_in_dot_or_dot_dot_is_left_alone():
-    # The directories . and .. at the end of a path are not a full stop.
+def test_a_path_ending_in_dot_dot_is_left_alone():
+    # The parent directory at the end of a path is not a full stop.
     assert kitten.without_trailing_periods(flags("######"), "foo/..") is None
-    assert kitten.without_trailing_periods(flags("###"), "a/.") is None
     assert kitten.without_trailing_periods(flags("#####"), "../..") is None
+
+
+def test_a_full_stop_after_a_trailing_slash_is_dropped():
+    # "see https://e.com/docs/." is far more likely than a path ending in /.
+    #                         0123456789012345678901
+    got = kitten.without_trailing_periods(
+        flags("  ####################"), "https://e.com/docs/."
+    )
+    assert got == (2, 20), got
+    got = kitten.without_trailing_periods(flags("###"), "a/.")
+    assert got == (0, 1), got
 
 
 # ------------------------------------------------------------- integration
@@ -113,14 +124,17 @@ def highlighted_width(env, rows):
         capture_output=True,
         check=True,
     ).stdout
-    magic, width, _height, _maxval, pixels = shot.split(maxsplit=4)
-    assert magic == b"P6", magic
-    width = int(width)
+    # A binary PPM: "P6 WIDTH HEIGHT MAXVAL", one whitespace byte, then RGB.
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", shot)
+    assert header, shot[:20]
+    width = int(header.group(1))
+    pixels = shot[header.end() :]
+    highlight = bytes(HIGHLIGHT)
     columns = [
         x
         for y in range(rows)
         for x in range(width)
-        if tuple(pixels[3 * (y * width + x) :][:3]) == HIGHLIGHT
+        if pixels[3 * (y * width + x) : 3 * (y * width + x) + 3] == highlight
     ]
     return max(columns) - min(columns) + 1 if columns else 0
 

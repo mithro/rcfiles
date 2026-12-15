@@ -11,7 +11,9 @@ In kitty.conf:
     mouse_map left doublepress ungrabbed kitten select_word.py
     mouse_map shift+left doublepress grabbed,ungrabbed kitten select_word.py
 
-A path that ends in the directory . or .. ("foo/..") is left whole.
+A path that ends in the parent directory ("foo/..") is left whole. A single
+period after a slash is dropped like any other: "https://e.com/docs/." is
+far more often the end of a sentence than a path ending in "/.".
 
 When periods were dropped the selection is finished at once and is no longer
 a word selection: dragging after the double click does not extend it, and a
@@ -35,7 +37,9 @@ def without_trailing_periods(cells, text):
     word = text.rstrip(".")
     periods = len(text) - len(word)
     selected = [i for i, flag in enumerate(cells) if flag & 1]
-    if not periods or not word or word.endswith("/") or periods >= len(selected):
+    if not periods or not word or periods >= len(selected):
+        return None
+    if text.endswith("/.."):
         return None
     return selected[0], selected[-1 - periods]
 
