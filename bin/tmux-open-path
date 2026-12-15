@@ -9,8 +9,8 @@ no setting to open an editor instead. tmux sees the click first, so it can.
     tmux-open-path --install
 
 binds Ctrl+click in the tmux server named by $TMUX (tmux.conf runs this). On a
-Ctrl+click, tmux runs --check with the text of the clicked line and the
-pointer's column:
+Ctrl+click, tmux runs --check with the pane and the pointer's position, and
+the script reads that screen line from tmux:
 
   * the word under the pointer names an existing file, as PATH, PATH:LINE or
     PATH:LINE:COLUMN, relative to the pane's working directory: tmux runs
@@ -19,6 +19,10 @@ pointer's column:
     text goes to xdg-open instead.
   * anything else (a URL, a directory, plain text): the click is passed on to
     the program in the pane, unchanged.
+
+A pane running ssh or mosh shows another machine's paths, so every click
+there is passed on. Other ways of working elsewhere (docker, a nested tmux)
+are not detected: a path that also exists here opens the local file.
 
 Not handled: a path that wraps onto a second screen line, and a path that
 holds a space.
@@ -39,6 +43,15 @@ DELIMITERS = set(" \t\"'`()[]<>{}|,;=")
 
 LINE_SUFFIX = re.compile(r"^(.+?):(\d+)(?::\d+)?$")
 
+# Programs whose pane shows the files of another machine. kitten is kitty's
+# ssh wrapper.
+ELSEWHERE = {"ssh", "mosh-client", "kitten"}
+
+# Set while a press that opened a file waits for its release.
+HANDLED = "@open-path-handled"
+
+TAB_STOP = 8
+
 
 def char_at_column(line, column):
     """Index of the character drawn at terminal column COLUMN, or None."""
@@ -46,7 +59,10 @@ def char_at_column(line, column):
     for index, char in enumerate(line):
         if unicodedata.combining(char):
             continue
-        width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if char == "\t":
+            width = TAB_STOP - at % TAB_STOP
+        else:
+            width = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
         if at <= column < at + width:
             return index
         at += width
@@ -90,6 +106,11 @@ def find_target(line, column, cwd, home=None):
     return None
 
 
+def runs_elsewhere(command):
+    """Whether a pane running COMMAND shows another machine's files."""
+    return os.path.basename(command) in ELSEWHERE
+
+
 def is_text(path):
     try:
         with open(path, "rb") as f:
@@ -116,26 +137,58 @@ def open_command(path, number, environ):
 def install():
     """Bind Ctrl+click in the tmux server named by $TMUX."""
     script = shlex.quote(os.path.abspath(sys.argv[0]))
-    # #{q:...} quotes the text for the shell: the clicked line is whatever a
-    # program printed, and must never be run.
-    where = "--x=#{mouse_x} --cwd=#{q:pane_current_path} --line=#{q:mouse_line}"
-    check = f"{script} --check {where}"
-    opener = f"{script} --open --client=#{{q:client_name}} --pane=#{{pane_id}} {where}"
+    # Only a pane id and two numbers go on the shell command line. What is on
+    # the screen and the name of the working directory are whatever a program
+    # chose, and tmux's #{q:} leaves tabs and newlines in them unquoted.
+    where = "--pane=#{pane_id} --x=#{mouse_x} --y=#{mouse_y}"
+    opener = f"{script} --open --client=#{{q:client_name}} {where}"
     bindings = (
-        ("C-MouseDown1Pane", f'run-shell -t = "{opener}"'),
-        # Without this the program would see a release with no press.
-        ("C-MouseUp1Pane", ""),
+        (
+            "C-MouseDown1Pane",
+            ["if-shell", "-t", "=", f"{script} --check {where}"]
+            + [f'set-option -g {HANDLED} 1 ; run-shell -t = "{opener}"']
+            + ["send-keys -M"],
+        ),
+        # The release follows its press: swallowed when the press opened a
+        # file, so the program never sees a release without a press.
+        (
+            "C-MouseUp1Pane",
+            ["if-shell", "-F", "-t", "=", f"#{{{HANDLED}}}"]
+            + [f"set-option -gu {HANDLED}", "send-keys -M"],
+        ),
     )
-    for key, handled in bindings:
-        subprocess.run(
-            ["tmux", "bind-key", "-n", key]
-            + ["if-shell", "-t", "=", check, handled, "send-keys -M"],
-            check=True,
-        )
+    for key, command in bindings:
+        subprocess.run(["tmux", "bind-key", "-n", key, *command], check=True)
 
 
-def open_target(target, args):
-    in_terminal, argv = open_command(*target, os.environ)
+def tmux_output(*args):
+    """Output of a tmux command, without the newline tmux adds."""
+    out = subprocess.run(
+        ["tmux", *args], check=True, capture_output=True, text=True
+    ).stdout
+    return out.removesuffix("\n")
+
+
+def clicked_target(pane, x, y):
+    """The file under the pointer in PANE, as (path, line number, cwd)."""
+    state = tmux_output(
+        "display-message", "-p", "-t", pane,
+        "#{pane_in_mode}\t#{pane_current_command}\t#{pane_current_path}",
+    )  # fmt: skip
+    in_mode, command, cwd = state.split("\t", 2)
+    # In copy mode the screen shows history, which capture-pane's line
+    # numbers do not follow.
+    if in_mode != "0" or runs_elsewhere(command):
+        return None
+    line = tmux_output("capture-pane", "-p", "-t", pane, "-S", str(y), "-E", str(y))
+    target = find_target(line, x, cwd)
+    if target is None:
+        return None
+    return (*target, cwd)
+
+
+def open_target(path, number, cwd, client, pane):
+    in_terminal, argv = open_command(path, number, os.environ)
     if not in_terminal:
         subprocess.Popen(
             argv,
@@ -146,11 +199,13 @@ def open_target(target, args):
         )
         return
     popup = ["tmux", "display-popup", "-E", "-B", "-w", "100%", "-h", "100%"]
-    if args.client:
-        popup += ["-c", args.client]
-    if args.pane:
-        popup += ["-t", args.pane]
-    subprocess.run(popup + ["-d", args.cwd, shlex.join(argv)], check=True)
+    if client:
+        popup += ["-c", client]
+    # tmux expands formats in the directory: ## is a literal #.
+    popup += ["-t", pane, "-d", cwd.replace("#", "##"), shlex.join(argv)]
+    # The popup's status is the editor's, and an editor may exit non-zero
+    # (vim after :cq). That is not this script failing.
+    subprocess.run(popup, check=False)
 
 
 def main():
@@ -161,21 +216,22 @@ def main():
         "--check", action="store_true", help="exit 0 if a file is under the pointer"
     )
     mode.add_argument("--open", action="store_true", help="open that file")
-    parser.add_argument("--line", default="", help="text of the clicked line")
+    parser.add_argument("--pane", default="", help="tmux pane that was clicked")
     parser.add_argument("--x", type=int, default=0, help="column of the pointer")
-    parser.add_argument("--cwd", default=".", help="working directory of the pane")
+    parser.add_argument("--y", type=int, default=0, help="row of the pointer")
     parser.add_argument("--client", help="tmux client to show the popup on")
-    parser.add_argument("--pane", help="tmux pane that was clicked")
     args = parser.parse_args()
 
     if args.install:
         install()
         return 0
-    target = find_target(args.line, args.x, args.cwd)
+    if not re.fullmatch(r"%\d+", args.pane):
+        parser.error("--pane must be a tmux pane id, such as %3")
+    target = clicked_target(args.pane, args.x, args.y)
     if target is None:
         return 1
     if args.open:
-        open_target(target, args)
+        open_target(*target, args.client, args.pane)
     return 0
 
 

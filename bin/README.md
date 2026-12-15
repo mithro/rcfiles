@@ -38,7 +38,7 @@ This directory contains utility scripts that are symlinked to `~/bin/` during se
 - **`eog`** - Eye of GNOME image viewer wrapper
 - **`fastcomplete`** - Fast bash completion helper
 - **`out`** - Output helper utility
-- **`tmux-open-path`** - Ctrl+click a file path (`PATH` or `PATH:LINE`) in a tmux pane to open it in `$VISUAL`/`$EDITOR`, in a popup over the window; a file that is not text goes to `xdg-open`. Every other Ctrl+click is passed on to the program in the pane. `tmux.conf` runs `tmux-open-path --install` to bind it. Tests: `uv run python bin/test_tmux_open_path.py`
+- **`tmux-open-path`** - Ctrl+click a file path (`PATH` or `PATH:LINE`) in a tmux pane to open it in `$VISUAL`/`$EDITOR`, in a popup over the window; a file that is not text goes to `xdg-open`. Every other Ctrl+click is passed on to the program in the pane, as is every click in a pane running ssh or mosh. `tmux.conf` runs `tmux-open-path --install` to bind it. Tests: `uv run python bin/test_tmux_open_path.py`
 
 ### Specialized Tools
 
