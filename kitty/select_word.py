@@ -11,8 +11,11 @@ In kitty.conf:
     mouse_map left doublepress ungrabbed kitten select_word.py
     mouse_map shift+left doublepress grabbed,ungrabbed kitten select_word.py
 
-When periods were dropped the selection is finished at once, so dragging
-after the double click does not extend it word by word.
+A path that ends in the directory . or .. ("foo/..") is left whole.
+
+When periods were dropped the selection is finished at once and is no longer
+a word selection: dragging after the double click does not extend it, and a
+right click extends it by the cell, not by the word.
 """
 
 try:
@@ -29,9 +32,10 @@ def without_trailing_periods(cells, text):
     CELLS is kitty's buffer of one flag byte per screen cell, row after row,
     with bit 1 set on selected cells. TEXT is the selected text.
     """
-    periods = len(text) - len(text.rstrip("."))
+    word = text.rstrip(".")
+    periods = len(text) - len(word)
     selected = [i for i, flag in enumerate(cells) if flag & 1]
-    if not periods or periods >= len(selected):
+    if not periods or not word or word.endswith("/") or periods >= len(selected):
         return None
     return selected[0], selected[-1 - periods]
 
@@ -53,6 +57,9 @@ def handle_result(args, answer, target_window_id, boss):
         screen.current_selections(), window.text_for_selection()
     )
     if keep is None:
+        # Reading the selection above also marked it as drawn, so kitty
+        # would not draw it. Selecting again makes it new.
+        window.mouse_selection(MOUSE_SELECTION_WORD)
         return
     (y1, x1), (y2, x2) = (divmod(cell, screen.columns) for cell in keep)
     screen.start_selection(x1, y1, False, EXTEND_CELL, True)

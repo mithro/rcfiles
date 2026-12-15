@@ -58,7 +58,7 @@ The `linkit()` function in `setup.sh` implements a hostname-aware configuration 
 - `vim/`: Vim configuration with Pathogen plugin manager and multiple plugins as git submodules in `vim/bundle/`
 - `tmux/`: Tmux configuration with hostname-specific overrides; TPM vendored at `tmux/plugins/tpm` (plugins clone to `~/.tmux/plugins/`); plugin block in `tmux/tmux.conf-postfix` (appended by linkit after host parts)
 - `ssh/`: SSH configuration with control socket persistence and hostname-specific settings
-- `kitty/`: kitty terminal config; `ssh.conf` (symlinked to `~/.config/kitty/ssh.conf` by `kitty_conf()`) sets `share_connections no` so the ssh kitten doesn't override the `~/.ssh/config` ControlPath with its own `-o ControlPath=$XDG_RUNTIME_DIR/kssh-*` command-line injection
+- `kitty/`: kitty terminal config; `ssh.conf` (symlinked to `~/.config/kitty/ssh.conf` by `kitty_conf()`) sets `share_connections no` so the ssh kitten doesn't override the `~/.ssh/config` ControlPath with its own `-o ControlPath=$XDG_RUNTIME_DIR/kssh-*` command-line injection; `select_word.py` (symlinked next to it) is a kitten for the double click bindings that selects a word without its trailing periods, turned on by two `mouse_map` lines in the unmanaged `kitty.conf` (see its docstring; tests in `bin/test_kitty_select_word.py`)
 - `bin/`: Utility scripts symlinked to `~/bin/`
 - `gdb/`: GDB configuration including gdb-dashboard submodule
 - `awesome/`: Awesome window manager configuration (for desktop systems)

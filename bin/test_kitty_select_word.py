@@ -5,7 +5,8 @@ stdlib-only; run with:  uv run python bin/test_kitty_select_word.py
 
 The unit tests cover the choice of which cells to keep. The integration test
 double-clicks in a real kitty on a private Xvfb display, so nothing appears on
-the desktop; it is skipped where kitty, Xvfb, xdotool or xclip is missing.
+the desktop; it is skipped where kitty, Xvfb, xdotool, xclip or ImageMagick's
+import is missing.
 """
 
 import importlib.util
@@ -76,6 +77,13 @@ def test_hyperlink_flags_on_other_cells_are_not_the_selection():
     assert got == (3, 5), got
 
 
+def test_a_path_ending_in_dot_or_dot_dot_is_left_alone():
+    # The directories . and .. at the end of a path are not a full stop.
+    assert kitten.without_trailing_periods(flags("######"), "foo/..") is None
+    assert kitten.without_trailing_periods(flags("###"), "a/.") is None
+    assert kitten.without_trailing_periods(flags("#####"), "../..") is None
+
+
 # ------------------------------------------------------------- integration
 
 LINE = "notes.md. and src/a.py:7 then wait... v1.2.3. plain end."
@@ -94,8 +102,32 @@ CLICKS = [  # (column to double-click, shift held, selection wanted)
 ]
 
 
+HIGHLIGHT = (255, 0, 255)  # selection_background in the test's kitty
+
+
+def highlighted_width(env, rows):
+    """Width in pixels of the highlight within the top ROWS rows of the screen."""
+    shot = subprocess.run(
+        ["import", "-window", "root", "-depth", "8", "ppm:-"],
+        env=env,
+        capture_output=True,
+        check=True,
+    ).stdout
+    magic, width, _height, _maxval, pixels = shot.split(maxsplit=4)
+    assert magic == b"P6", magic
+    width = int(width)
+    columns = [
+        x
+        for y in range(rows)
+        for x in range(width)
+        if tuple(pixels[3 * (y * width + x) :][:3]) == HIGHLIGHT
+    ]
+    return max(columns) - min(columns) + 1 if columns else 0
+
+
 def test_double_click_in_a_real_kitty():
-    missing = [p for p in ("kitty", "Xvfb", "xdotool", "xclip") if not shutil.which(p)]
+    tools = ("kitty", "Xvfb", "xdotool", "xclip", "import")
+    missing = [p for p in tools if not shutil.which(p)]
     if missing:
         print(f"     ({', '.join(missing)} not installed: integration test skipped)")
         return
@@ -121,6 +153,10 @@ def test_double_click_in_a_real_kitty():
         unwanted = ("WAYLAND_DISPLAY", "XAUTHORITY", "KITTY_LISTEN_ON")
         env = {k: v for k, v in os.environ.items() if k not in unwanted}
         env["DISPLAY"] = display
+        # Keep this kitty out of the real one's cache (it stores the window
+        # size there) and off the session bus.
+        env["KITTY_CACHE_DIRECTORY"] = tmp
+        env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
 
         def run(*cmd):
             return subprocess.run(
@@ -134,6 +170,9 @@ def test_double_click_in_a_real_kitty():
         kitty = subprocess.Popen(
             ["kitty", "--config", "NONE", "-o", "linux_display_server=x11"]
             + ["-o", "allow_remote_control=yes", "--listen-on", f"unix:{sock}"]
+            + ["-o", "remember_window_size=no", "-o", "initial_window_width=100c"]
+            + ["-o", "initial_window_height=24c"]
+            + ["-o", "selection_background=#ff00ff", "-o", "window_padding_width=0"]
             + ["-o", f"mouse_map left doublepress ungrabbed {action}"]
             + ["-o", f"mouse_map shift+left doublepress grabbed,ungrabbed {action}"]
             + ["sh", "-c", f"printf '%s\\n' '{LINE}'; sleep 300"],
@@ -177,11 +216,20 @@ def test_double_click_in_a_real_kitty():
             where = f"column {column}, shift={shift}"
             assert selected == want, f"{where}: selected {selected!r}, not {want!r}"
             assert primary == want, f"{where}: primary is {primary!r}, not {want!r}"
+            # What is selected must also be what is shown as selected.
+            shown = highlighted_width(env, int(cell_h)) / cell_w
+            assert abs(shown - len(want)) < 0.5, (
+                f"{where}: {shown:.1f} cells are highlighted, not {len(want)}"
+            )
     finally:
         for process in (kitty, xvfb):
             if process is not None:
                 process.terminate()
-                process.wait()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
