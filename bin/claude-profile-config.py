@@ -40,18 +40,26 @@ import os
 import pathlib
 import sys
 
+# Each account's colour. `light` and `dark` are those of the Chrome profile
+# used for the account in the everyday Chrome: for the last two, the frame and
+# the accent of a swatch of Chrome's theme picker (go-claude-profile's
+# docs/chrome-theme-colours.md has the table), so the account looks the same
+# there, in its claude-chrome Chromes and, with `xterm`, in a terminal.
 ACCOUNTS = [
     {
+        # Orange: the hue of the "Work" profile's theme.
         "email": "me@mith.ro",
-        "color": {"light": "#1baf7a", "dark": "#00d787", "xterm": 42},
+        "color": {"light": "#c8842c", "dark": "#e0a458", "xterm": 208},
     },
     {
+        # Chrome's Green: row 2, 1st swatch.
         "email": "claude@mith.ro",
-        "color": {"light": "#eb6834", "dark": "#ff8700", "xterm": 208},
+        "color": {"light": "#23501b", "dark": "#a0d490", "xterm": 70},
     },
     {
+        # Chrome's Blue: row 1, 1st swatch.
         "email": "claude@wafer.space",
-        "color": {"light": "#2a78d6", "dark": "#00afff", "xterm": 39},
+        "color": {"light": "#0842a0", "dark": "#a8c7fa", "xterm": 33},
     },
 ]
 
