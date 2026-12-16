@@ -96,7 +96,7 @@ fi
 ##########################################################################
 # If we don't want to send email, then we should clean up.
 if [ $SENDEMAIL -eq 0 ]; then
-	rm $OUTPUTDIR/*
+	rm "${OUTPUTDIR:?}"/*
 else
 # Check if we have already sent an email - indicated by file left in $OUTPUTDIR
 	if [ "$(ls "$OUTPUTDIR" | wc -l)" -gt 1 ]; then

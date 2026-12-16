@@ -13,7 +13,7 @@ sudo apt-get install \
 
 # Copy rcfiles
 (
-	cp -rf config ~/.config/awesome
+	cp -Rf config ~/.config/awesome
 	# Fix $HOME references
 	find ~/.config/awesome -type f -print0 | while IFS= read -r -d '' FILE; do
 		sed -i -e "s^~/^$HOME/^g" "$FILE"
