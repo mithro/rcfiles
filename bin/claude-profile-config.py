@@ -43,7 +43,7 @@ import sys
 # Each account's colour. For the last two, `light` and `dark` are the top and
 # the accent of a swatch of Chrome's theme picker, and `xterm` is the terminal
 # colour that looks like it: the colours `claude-profile colour ACCOUNT green`
-# and `... blue` give (go-claude-profile's docs/chrome-theme-colours.md has
+# and `... navy` give (go-claude-profile's docs/chrome-theme-colours.md has
 # the table). The account's claude-chrome Chromes have a frame of that colour;
 # in dark mode, the same swatch picked in the everyday Chrome gives its window
 # only a faint tint of it.
@@ -59,9 +59,9 @@ ACCOUNTS = [
         "color": {"light": "#23501b", "dark": "#a0d490", "xterm": 70},
     },
     {
-        # Chrome's Blue: row 1, 1st swatch.
+        # Chrome's Navy: row 1, 3rd swatch.
         "email": "claude@wafer.space",
-        "color": {"light": "#0842a0", "dark": "#a8c7fa", "xterm": 33},
+        "color": {"light": "#1f467e", "dark": "#aac7ff", "xterm": 68},
     },
 ]
 
