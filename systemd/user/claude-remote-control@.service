@@ -40,6 +40,13 @@ WorkingDirectory=%h/claude-rc
 Environment=CLAUDE_CONFIG_DIR=%h/.claude-rc
 Environment=CLAUDE_PROFILE=rc
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+# Claude Code takes its last session up again only when bridge-pointer.json,
+# its record of it, was modified in about the last 4 hours (a running server
+# does that hourly). After a longer gap, such as a night with the laptop
+# asleep and then a restart, it makes a second session with the same title,
+# and a message sent to that title reaches neither. So make the record look
+# recent. -c: never make one; "-": a failure does not keep the server down.
+ExecStartPre=-/bin/sh -c 'exec touch -c %h/.claude-rc/projects/*-claude-rc/bridge-pointer.json'
 ExecStart=%h/.local/bin/claude remote-control --name "%i remote control"
 Restart=always
 RestartSec=30
