@@ -117,7 +117,8 @@ SETS = {
 }
 
 # A project's config: the set of the work-type config named by `base`, then
-# the project's own plugins and marketplaces, and its account. A project
+# the project's own plugins and marketplaces, its account, and (`auto_mode`,
+# a JSON file beside this script) its settings.json `autoMode` block. A project
 # without `account` is worked on under more than one account: each of its
 # profiles is created with the account named on the command line.
 PROJECTS = {
@@ -143,6 +144,12 @@ PROJECTS = {
                 "source": {"source": "github", "repo": "fpgas-online/fpgas.online-mcp"}
             },
         },
+        # What auto mode's permission check is told about the project: its
+        # deploy target and hosts, what the user has approved for good
+        # (deploys to welland.fpgas.online, restarting its Raspberry Pis) and
+        # what still needs their word each time. Without it the check sees an
+        # unknown production host and refuses each deploy.
+        "auto_mode": "claude-profile-fpgas-online.automode.json",
     },
     # Tiny Tapeout: shuttle and demo-board work.
     "tinytapeout": {"base": "code", "plugins": [], "marketplaces": {}},
@@ -221,6 +228,9 @@ def build_configs(enabled_plugins):
             "plugins": list(project["plugins"]),
             "links": dict(base["links"]),
         }
+        if "auto_mode" in project:
+            block = pathlib.Path(__file__).with_name(project["auto_mode"])
+            configs[name]["settings"]["autoMode"] = json.loads(block.read_text())
         if "account" in project:
             configs[name]["account"] = project["account"]
         if "trusted_folders" in project:

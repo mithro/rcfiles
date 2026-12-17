@@ -88,6 +88,23 @@ def main():
             config["from"] == "default"
             and config["links"] == {"rules": "~/.claude/rules"},
         )
+        auto_mode = config["settings"].get("autoMode")
+        if "auto_mode" in project:
+            # A list without "$defaults" would replace Claude Code's own rules.
+            check(
+                f"{name}: its auto mode block, which keeps the default rules",
+                isinstance(auto_mode.get("environment"), list)
+                and all(
+                    rules[0] == "$defaults"
+                    for key, rules in auto_mode.items()
+                    if key != "environment"
+                )
+                and "soft_deny" not in auto_mode
+                and "hard_deny" not in auto_mode,
+                auto_mode,
+            )
+        else:
+            check(f"{name}: no auto mode block", auto_mode is None, auto_mode)
         check(
             f"{name}: its account, when it has one, is a shared one",
             project.get("account") in [None, *(a["email"] for a in mod.ACCOUNTS)],
