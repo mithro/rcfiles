@@ -27,6 +27,10 @@
 # Claude Code's own binary is started, not claude-profile's `claude`
 # launcher: the launcher needs a terminal to ask which profile, and ignores
 # CLAUDE_CONFIG_DIR.
+#
+# The title is given to a session when it is made. A restart takes the same
+# session up again, with the title it has, so a changed --name renames
+# nothing: type /rename in the session, once.
 [Unit]
 Description=Claude Code Remote Control as %i (profile rc)
 Documentation=https://code.claude.com/docs/en/remote-control
