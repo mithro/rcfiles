@@ -89,7 +89,13 @@ def main():
             and config["links"] == {"rules": "~/.claude/rules"},
         )
         auto_mode = config["settings"].get("autoMode")
-        if "auto_mode" in project:
+        check(
+            f"{name}: only the keys of its settings file beside the plugins",
+            set(config["settings"]) - {"enabledPlugins", "extraKnownMarketplaces"}
+            == ({"autoMode", "hooks"} if "settings" in project else set()),
+            sorted(config["settings"]),
+        )
+        if "settings" in project:
             # A list without "$defaults" would replace Claude Code's own rules.
             check(
                 f"{name}: its auto mode block, which keeps the default rules",
