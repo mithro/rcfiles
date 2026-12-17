@@ -117,7 +117,8 @@ SETS = {
 }
 
 # A project's config: the set of the work-type config named by `base`, then
-# the project's own plugins and marketplaces, and its account. A project
+# the project's own plugins and marketplaces, its account, and (`settings`,
+# a JSON file beside this script) more settings.json keys of its own. A project
 # without `account` is worked on under more than one account: each of its
 # profiles is created with the account named on the command line.
 PROJECTS = {
@@ -143,6 +144,14 @@ PROJECTS = {
                 "source": {"source": "github", "repo": "fpgas-online/fpgas.online-mcp"}
             },
         },
+        # `autoMode`: what auto mode's permission check is told about the
+        # project: its deploy target and hosts, what the user has approved for
+        # good (deploys to welland.fpgas.online, restarting its Raspberry
+        # Pis) and what still needs their word each time. Without it the check
+        # sees an unknown production host and refuses each deploy.
+        # `hooks`: each refusal is logged by the coordinator's script, on the
+        # host that has it (desktop); elsewhere the hook does nothing.
+        "settings": "claude-profile-fpgas-online.settings.json",
     },
     # Tiny Tapeout: shuttle and demo-board work.
     "tinytapeout": {"base": "code", "plugins": [], "marketplaces": {}},
@@ -221,6 +230,12 @@ def build_configs(enabled_plugins):
             "plugins": list(project["plugins"]),
             "links": dict(base["links"]),
         }
+        if "settings" in project:
+            own = pathlib.Path(__file__).with_name(project["settings"])
+            for key, value in json.loads(own.read_text()).items():
+                if key in configs[name]["settings"]:
+                    raise Misplaced(f"{own.name} sets {key}, which the config sets already")
+                configs[name]["settings"][key] = value
         if "account" in project:
             configs[name]["account"] = project["account"]
         if "trusted_folders" in project:
