@@ -23,15 +23,31 @@ SIX_HOURS = 6 * 3600
 
 
 def start_pre(home):
-    """The unit's ExecStartPre as an argv, the way systemd would run it."""
+    """The unit's ExecStartPre as an argv, the way systemd would run it.
+
+    systemd makes "$$" a "$" and leaves the rest of a quoted argument alone;
+    the line must need nothing else of it (no %specifier, no ${VAR}).
+    """
+    section, lines = None, []
     with open(UNIT) as f:
-        lines = [x.strip() for x in f if x.startswith("ExecStartPre=")]
+        for line in f:
+            line = line.strip()
+            if line.startswith("["):
+                section = line
+            elif line.startswith("ExecStartPre="):
+                lines.append((section, line))
     assert len(lines) == 1, f"expected one ExecStartPre, found {lines}"
-    command = lines[0].partition("=")[2]
+    section, line = lines[0]
+    assert section == "[Service]", (
+        f"ExecStartPre is in {section}, where systemd ignores it"
+    )
+    command = line.partition("=")[2]
     assert command.startswith("-"), "a failure must not keep the server down"
-    command = command[1:].replace("%h", home)
-    assert "%" not in command and "$" not in command, f"not expanded here: {command}"
-    return shlex.split(command)
+    command = command[1:]
+    assert "%" not in command, f"a specifier is not expanded here: {command}"
+    assert "$" not in command.replace("$$", ""), f"not expanded here: {command}"
+    assert home not in command, "the home directory must come from $HOME"
+    return shlex.split(command.replace("$$", "$"))
 
 
 def pointer(home, project):
@@ -53,7 +69,8 @@ def age(path):
 
 
 def run(home):
-    subprocess.run(start_pre(home), check=True, cwd=home)
+    env = {"HOME": home, "PATH": os.environ["PATH"]}
+    subprocess.run(start_pre(home), check=True, cwd=home, env=env)
 
 
 def test_old_pointer_is_made_recent(home):
@@ -74,6 +91,14 @@ def test_no_pointer_is_made_in_an_existing_project(home):
     os.makedirs(os.path.dirname(path))
     run(home)
     assert not os.path.exists(path), "an empty pointer was made"
+
+
+def test_home_with_a_space_and_a_quote(home):
+    home = os.path.join(home, "a b'c")
+    os.mkdir(home)
+    path = make_old_pointer(home, "-home-tim-claude-rc")
+    run(home)
+    assert age(path) < 60, f"still {age(path):.0f} s old"
 
 
 def test_other_directories_are_left_alone(home):
@@ -99,6 +124,7 @@ def main():
         test_old_pointer_is_made_recent,
         test_no_pointer_is_made_on_a_new_host,
         test_no_pointer_is_made_in_an_existing_project,
+        test_home_with_a_space_and_a_quote,
         test_other_directories_are_left_alone,
     ]
     # Run every case, also after one has failed.

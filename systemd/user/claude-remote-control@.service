@@ -30,7 +30,8 @@
 #
 # The title is given to a session when it is made. A restart takes the same
 # session up again, with the title it has, so a changed --name renames
-# nothing: type /rename in the session, once.
+# nothing: type /rename in the session, once (seen to last over a restart on
+# Claude Code 2.1.352; not documented).
 [Unit]
 Description=Claude Code Remote Control as %i (profile rc)
 Documentation=https://code.claude.com/docs/en/remote-control
@@ -45,12 +46,20 @@ Environment=CLAUDE_CONFIG_DIR=%h/.claude-rc
 Environment=CLAUDE_PROFILE=rc
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 # Claude Code takes its last session up again only when bridge-pointer.json,
-# its record of it, was modified in about the last 4 hours (a running server
-# does that hourly). After a longer gap, such as a night with the laptop
-# asleep and then a restart, it makes a second session with the same title,
-# and a message sent to that title reaches neither. So make the record look
-# recent. -c: never make one; "-": a failure does not keep the server down.
-ExecStartPre=-/bin/sh -c 'exec touch -c %h/.claude-rc/projects/*-claude-rc/bridge-pointer.json'
+# its record of it, is recent: "roughly the last 4 hours", as `claude
+# remote-control --help` says of --continue. It goes by the file's
+# modification time ("[bridge:pointer] stale mtime, clearing" in the binary),
+# which a running server renews hourly. After a longer gap, such as a night
+# with the laptop asleep and then a restart, it makes a second session with
+# the same title, and a message sent to that title reaches neither. So make
+# the record look recent. Tested on 2.1.352 with a server that had been
+# stopped for 5 hours, not longer.
+# -c: a host without a record gets none. "-": a failure does not keep the
+# server down. "$$HOME" and not %h: the shell expands it inside the quotes.
+# A record that has gone bad no longer ages out. Should the server not come
+# up on one: stop this unit, delete the file, start it. It then makes a new
+# session, so archive the old one on claude.ai.
+ExecStartPre=-/bin/sh -c 'exec touch -c "$$HOME"/.claude-rc/projects/*-claude-rc/bridge-pointer.json'
 ExecStart=%h/.local/bin/claude remote-control --name "%i remote control"
 Restart=always
 RestartSec=30
