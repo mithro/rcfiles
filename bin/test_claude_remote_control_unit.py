@@ -25,8 +25,8 @@ SIX_HOURS = 6 * 3600
 def start_pre(home):
     """The unit's ExecStartPre as an argv, the way systemd would run it.
 
-    systemd makes "$$" a "$" and leaves the rest of a quoted argument alone;
-    the line must need nothing else of it (no %specifier, no ${VAR}).
+    Of what systemd does to a command line, only "$$" to "$" is done here, so
+    the line must need nothing else (no %specifier, no ${VAR}).
     """
     section, lines = None, []
     with open(UNIT) as f:

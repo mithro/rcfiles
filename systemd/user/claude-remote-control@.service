@@ -47,9 +47,11 @@ Environment=CLAUDE_PROFILE=rc
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 # Claude Code takes its last session up again only when bridge-pointer.json,
 # its record of it, is recent: "roughly the last 4 hours", as `claude
-# remote-control --help` says of --continue. It goes by the file's
-# modification time ("[bridge:pointer] stale mtime, clearing" in the binary),
-# which a running server renews hourly. After a longer gap, such as a night
+# remote-control --help` says of --continue. This unit does not pass
+# --continue: that a plain start does the same, within the same limit, was
+# seen on 2.1.352 and is not documented. It goes by the file's modification
+# time ("[bridge:pointer] stale mtime, clearing" in the binary), which a
+# running server was seen to renew hourly. After a longer gap, such as a night
 # with the laptop asleep and then a restart, it makes a second session with
 # the same title, and a message sent to that title reaches neither. So make
 # the record look recent. Tested on 2.1.352 with a server that had been
@@ -57,8 +59,9 @@ Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 # -c: a host without a record gets none. "-": a failure does not keep the
 # server down. "$$HOME" and not %h: the shell expands it inside the quotes.
 # A record that has gone bad no longer ages out. Should the server not come
-# up on one: stop this unit, delete the file, start it. It then makes a new
-# session, so archive the old one on claude.ai.
+# up on one: stop this unit, delete that bridge-pointer.json at once (the
+# watchdog timer starts a stopped unit within 5 minutes), start the unit. It
+# then makes a new session, so archive the old one on claude.ai.
 ExecStartPre=-/bin/sh -c 'exec touch -c "$$HOME"/.claude-rc/projects/*-claude-rc/bridge-pointer.json'
 ExecStart=%h/.local/bin/claude remote-control --name "%i remote control"
 Restart=always
