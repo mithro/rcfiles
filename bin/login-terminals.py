@@ -35,9 +35,16 @@ FRONT_SOCK = os.path.join(HOME, ".ssh", "agent", "front.sock")
 RECONNECT_DELAY = 30
 
 TMUX_ATTACH = [
-    "tmux", "-L", "main",
-    "new-session", "-t", "default", ";",
-    "set-option", "destroy-unattached", "keep-last",
+    "tmux",
+    "-L",
+    "main",
+    "new-session",
+    "-t",
+    "default",
+    ";",
+    "set-option",
+    "destroy-unattached",
+    "keep-last",
 ]
 
 
@@ -54,7 +61,9 @@ def key_fingerprint(key):
     """SHA256 fingerprint of KEY, read from the public half (no passphrase)."""
     out = subprocess.run(
         ["ssh-keygen", "-l", "-f", key + ".pub"],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout
     return out.split()[1]
 
@@ -64,12 +73,11 @@ def key_loaded(key):
     fingerprint = key_fingerprint(key)
     # rc 1 = agent has no identities, rc 2 = cannot reach the agent.
     listing = subprocess.run(
-        ["ssh-add", "-l"], capture_output=True, text=True)
+        ["ssh-add", "-l"], check=False, capture_output=True, text=True
+    )
     if listing.returncode == 2:
         sys.stderr.write(listing.stderr)
-    return any(
-        fingerprint in line.split()[1:2]
-        for line in listing.stdout.splitlines())
+    return any(fingerprint in line.split()[1:2] for line in listing.stdout.splitlines())
 
 
 def kitty(title, command):
@@ -102,7 +110,7 @@ def already_running(*args):
         except OSError:
             continue  # the process exited while we were looking
         for i, arg in enumerate(argv[:2]):  # [script] or [python, script]
-            if os.path.basename(arg) == name and argv[i + 1:] == want:
+            if os.path.basename(arg) == name and argv[i + 1 :] == want:
                 return True
     return False
 
@@ -110,14 +118,14 @@ def already_running(*args):
 def cmd_tmux():
     """Runs inside the tmux kitty. Not an exec: this process staying alive
     is what already_running() looks for."""
-    return subprocess.run(TMUX_ATTACH).returncode
+    return subprocess.run(TMUX_ATTACH, check=False).returncode
 
 
 def cmd_load_key(key):
     """Runs inside the key-loading kitty: retry ssh-add until KEY is loaded."""
     while not key_loaded(key):
         print(f"{key} is not in the ssh-agent ({os.environ.get('SSH_AUTH_SOCK')}).")
-        result = subprocess.run([ssh_add_wrapper(), key])
+        result = subprocess.run([ssh_add_wrapper(), key], check=False)
         if result.returncode != 0:
             try:
                 input("ssh-add failed; Enter to retry, Ctrl-C to give up: ")
@@ -133,10 +141,12 @@ def cmd_ssh_loop(host):
     ssh = ["kitten", "ssh"] if shutil.which("kitten") else ["ssh"]
     try:
         while True:
-            rc = subprocess.run(ssh + ["-A", host]).returncode
+            rc = subprocess.run(ssh + ["-A", host], check=False).returncode
             stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-            print(f"[{stamp}] ssh {host} exited ({rc}); "
-                  f"reconnecting in {RECONNECT_DELAY}s (Ctrl-C to stop)")
+            print(
+                f"[{stamp}] ssh {host} exited ({rc}); "
+                f"reconnecting in {RECONNECT_DELAY}s (Ctrl-C to stop)"
+            )
             time.sleep(RECONNECT_DELAY)
     except KeyboardInterrupt:
         return 130
@@ -153,7 +163,7 @@ def spawn(title, mode_args, dry_run, wait=False):
     if dry_run:
         return 0
     if wait:
-        return subprocess.run(argv).returncode
+        return subprocess.run(argv, check=False).returncode
     subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL)
     return 0
 
@@ -161,13 +171,18 @@ def spawn(title, mode_args, dry_run, wait=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("hosts", nargs="*", metavar="HOST")
-    parser.add_argument("--key", default=DEFAULT_KEY,
-                        help="private key that must be in the agent (%(default)s)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="print the kitty commands instead of running them")
+    parser.add_argument(
+        "--key",
+        default=DEFAULT_KEY,
+        help="private key that must be in the agent (%(default)s)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the kitty commands instead of running them",
+    )
     parser.add_argument("--tmux", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--load-key", action="store_true",
-                        help=argparse.SUPPRESS)
+    parser.add_argument("--load-key", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--ssh-loop", metavar="HOST", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -191,12 +206,17 @@ def main():
     if key_loaded(args.key):
         print(f"{args.key} already in the ssh-agent")
     else:
-        spawn("ssh-add " + os.path.basename(args.key),
-              ["--key", args.key, "--load-key"], args.dry_run, wait=True)
+        spawn(
+            "ssh-add " + os.path.basename(args.key),
+            ["--key", args.key, "--load-key"],
+            args.dry_run,
+            wait=True,
+        )
         if not args.dry_run and not key_loaded(args.key):
             sys.stderr.write(
                 f"{args.key} still not in the ssh-agent; "
-                "not opening the ssh terminals\n")
+                "not opening the ssh terminals\n"
+            )
             return 1
 
     for host in args.hosts:
