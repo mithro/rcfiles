@@ -38,7 +38,7 @@ This directory contains utility scripts that are symlinked to `~/bin/` during se
 - **`eog`** - Eye of GNOME image viewer wrapper
 - **`fastcomplete`** - Fast bash completion helper
 - **`out`** - Output helper utility
-- **`login-terminals.py`** - Open the login kitty terminals: one attached to the local tmux, then (after loading `new_misc_key` into the ssh-agent if it is missing) one `ssh -A HOST` reconnect loop per host argument. Run from `~/.config/autostart/login-terminals.desktop`, which holds the host list; `--dry-run` prints the kitty commands
+- **`login-terminals.py`** - Open the login kitty terminals: one attached to the local tmux, then (after loading `new_misc_key` into the ssh-agent if it is missing) one `ssh -A HOST` reconnect loop per host argument. Run from `~/.config/autostart/login-terminals.desktop`, which holds the host list; `--dry-run` prints the kitty commands. A terminal that is already open is not opened again, and only one run opens terminals at a time. Tests (stub programs only, no windows): `uv run python bin/test_login_terminals.py`
 - **`tmux-open-path`** - Ctrl+click a file path (`PATH` or `PATH:LINE`) in a tmux pane to open it in `$VISUAL`/`$EDITOR`, in a popup over the window; a file that is not text goes to `xdg-open`. Every other Ctrl+click is passed on to the program in the pane, as is every click in a pane running ssh or mosh. `tmux.conf` runs `tmux-open-path --install` to bind it. Tests: `uv run python bin/test_tmux_open_path.py`
 
 Tests for things outside `bin/` also live here so `make test` finds them: `test_kitty_select_word.py` covers `kitty/select_word.py`, the kitty kitten that makes a double click leave out a word's trailing periods.

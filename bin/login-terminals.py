@@ -9,10 +9,13 @@
          while true; do ssh -A HOST; sleep 30; done
 
 Usage:
-    login-terminals.py [--dry-run] [--key PATH] HOST [HOST ...]
+    login-terminals.py [--dry-run] [--key PATH] [HOST ...]
+
+With no HOST only the tmux terminal is opened, and the key is not looked at.
 
 A terminal that is already running (from an earlier run of this script) is
-not opened again, so re-running this only fills in the missing ones.
+not opened again, so re-running this only fills in the missing ones. Only one
+run opens terminals at a time; a second one waits for the first.
 
 Run from an XDG autostart entry (~/.config/autostart/login-terminals.desktop),
 which is also where the host list lives.
@@ -22,7 +25,9 @@ session and must not depend on whichever python is first on PATH.
 """
 
 import argparse
+import fcntl
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,6 +38,13 @@ DEFAULT_KEY = os.path.join(HOME, ".ssh", "keys", "new_misc_key")
 # The stable agent socket every tmux pane uses (see tmux-server.service).
 FRONT_SOCK = os.path.join(HOME, ".ssh", "agent", "front.sock")
 RECONNECT_DELAY = 30
+# How long to wait for a new kitty to start its program.
+STARTUP_WAIT = 15
+
+
+class Problem(Exception):
+    """Something the user has to fix; shown without a traceback."""
+
 
 TMUX_ATTACH = [
     "tmux",
@@ -59,17 +71,25 @@ def ssh_add_wrapper():
 
 def key_fingerprint(key):
     """SHA256 fingerprint of KEY, read from the public half (no passphrase)."""
-    out = subprocess.run(
+    result = subprocess.run(
         ["ssh-keygen", "-l", "-f", key + ".pub"],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
-    ).stdout
-    return out.split()[1]
+    )
+    fields = result.stdout.split()
+    if result.returncode != 0 or len(fields) < 2:
+        raise Problem(
+            f"cannot read the fingerprint of {key}.pub: {result.stderr.strip()}"
+        )
+    return fields[1]
 
 
-def key_loaded(key):
-    """True if KEY's fingerprint is listed by the ssh-agent."""
+LOADED, NOT_LOADED, NO_AGENT = "loaded", "not loaded", "no agent"
+
+
+def key_state(key):
+    """Whether the ssh-agent lists KEY: LOADED, NOT_LOADED or NO_AGENT."""
     fingerprint = key_fingerprint(key)
     # rc 1 = agent has no identities, rc 2 = cannot reach the agent.
     listing = subprocess.run(
@@ -77,7 +97,10 @@ def key_loaded(key):
     )
     if listing.returncode == 2:
         sys.stderr.write(listing.stderr)
-    return any(fingerprint in line.split()[1:2] for line in listing.stdout.splitlines())
+        return NO_AGENT
+    if any(fingerprint in line.split()[1:2] for line in listing.stdout.splitlines()):
+        return LOADED
+    return NOT_LOADED
 
 
 def kitty(title, command):
@@ -122,16 +145,33 @@ def cmd_tmux():
 
 
 def cmd_load_key(key):
-    """Runs inside the key-loading kitty: retry ssh-add until KEY is loaded."""
-    while not key_loaded(key):
-        print(f"{key} is not in the ssh-agent ({os.environ.get('SSH_AUTH_SOCK')}).")
-        result = subprocess.run([ssh_add_wrapper(), key], check=False)
-        if result.returncode != 0:
-            try:
-                input("ssh-add failed; Enter to retry, Ctrl-C to give up: ")
-            except (KeyboardInterrupt, EOFError):
-                return 1
-    return 0
+    """Runs inside the key-loading kitty: retry ssh-add until KEY is loaded.
+
+    Every attempt that does not end with the key listed stops to ask, so
+    that nothing here can repeat without the user.
+    """
+    agent = os.environ.get("SSH_AUTH_SOCK")
+    while True:
+        state = key_state(key)
+        if state == LOADED:
+            return 0
+        if state == NO_AGENT:
+            problem = f"cannot reach the ssh-agent ({agent})"
+        else:
+            print(f"{key} is not in the ssh-agent ({agent}).")
+            if subprocess.run([ssh_add_wrapper(), key], check=False).returncode != 0:
+                problem = "ssh-add failed"
+            elif key_state(key) == LOADED:
+                return 0
+            else:
+                # ~/bin/ssh-add adds to the local agent; the one listed here
+                # is the mux in front of it, which may be down.
+                problem = f"ssh-add added the key, but the ssh-agent ({agent}) does not list it"
+        try:
+            input(f"{problem}; Enter to retry, Ctrl-C to give up: ")
+        except EOFError:
+            print()
+            return 1
 
 
 def cmd_ssh_loop(host):
@@ -159,18 +199,63 @@ def spawn(title, mode_args, dry_run, wait=False):
         print(f"already running, not reopening: {title}", flush=True)
         return 0
     argv = kitty(title, self_command(*mode_args))
-    print("+", " ".join(argv), flush=True)
+    print("+", shlex.join(argv), flush=True)
     if dry_run:
         return 0
     if wait:
         return subprocess.run(argv, check=False).returncode
-    subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL)
+    terminal = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL)
+    # The terminal counts as running only once kitty has started its program;
+    # wait for that, so that the next run to look finds it.
+    deadline = time.monotonic() + STARTUP_WAIT
+    while terminal.poll() is None and time.monotonic() < deadline:
+        if already_running(*mode_args):
+            break
+        time.sleep(0.05)
     return 0
 
 
+def one_at_a_time():
+    """Wait until no other run of this script is opening terminals.
+
+    Returns the lock, which is held until this process exits.
+    """
+    where = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(HOME, ".cache")
+    os.makedirs(where, exist_ok=True)
+    lock = open(os.path.join(where, "login-terminals.lock"), "w")  # noqa: SIM115
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(
+            "another login-terminals is opening terminals; waiting for it", flush=True
+        )
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
+def hostname(value):
+    """A HOST argument: ssh would read one starting with "-" as an option."""
+    if not value or value.startswith("-"):
+        raise argparse.ArgumentTypeError(f"not a host name: {value!r}")
+    return value
+
+
 def main():
+    try:
+        return run()
+    except Problem as e:
+        sys.stderr.write(f"login-terminals: {e}\n")
+        return 1
+    except FileNotFoundError as e:  # a program that is not installed
+        sys.stderr.write(f"login-terminals: cannot run {e.filename}: {e.strerror}\n")
+        return 127
+    except KeyboardInterrupt:
+        return 130
+
+
+def run():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("hosts", nargs="*", metavar="HOST")
+    parser.add_argument("hosts", nargs="*", metavar="HOST", type=hostname)
     parser.add_argument(
         "--key",
         default=DEFAULT_KEY,
@@ -179,11 +264,14 @@ def main():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="print the kitty commands instead of running them",
+        help="print the kitty commands instead of running them "
+        "(with a HOST, the ssh-agent is still asked whether the key is loaded)",
     )
     parser.add_argument("--tmux", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--load-key", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--ssh-loop", metavar="HOST", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--ssh-loop", metavar="HOST", type=hostname, help=argparse.SUPPRESS
+    )
     args = parser.parse_args()
 
     # The desktop session's SSH_AUTH_SOCK is not guaranteed to be the agent
@@ -198,12 +286,15 @@ def main():
     if args.ssh_loop:
         return cmd_ssh_loop(args.ssh_loop)
 
+    if not args.dry_run:
+        lock = one_at_a_time()  # noqa: F841 - held until exit
+
     spawn("tmux", ["--tmux"], args.dry_run)
 
     if not args.hosts:
         return 0
 
-    if key_loaded(args.key):
+    if key_state(args.key) == LOADED:
         print(f"{args.key} already in the ssh-agent")
     else:
         spawn(
@@ -212,7 +303,7 @@ def main():
             args.dry_run,
             wait=True,
         )
-        if not args.dry_run and not key_loaded(args.key):
+        if not args.dry_run and key_state(args.key) != LOADED:
             sys.stderr.write(
                 f"{args.key} still not in the ssh-agent; "
                 "not opening the ssh terminals\n"
