@@ -966,10 +966,21 @@ function claude_mcp_http_in {
 
 function claude_plugin_disable {
 	# claude_plugin_disable PLUGIN: switch PLUGIN off in every config
-	# directory (claude_config_dirs). Harmless where it is not installed.
-	local plugin=$1 dir
+	# directory (claude_config_dirs) where it is installed and still on.
+	# Looking first keeps "already disabled" and "not found" out of the log
+	# for every profile on every run.
+	local plugin=$1 dir enabled
 	while IFS= read -r dir; do
-		claude_in "$dir" plugin disable "$plugin" > /dev/null || true
+		if ! enabled=$(claude_in "$dir" plugin list --json |
+			jq -r --arg p "$plugin" \
+				'.[] | select(.id == $p and .scope == "user") | .enabled'); then
+			echo "claude_plugin_disable: cannot list plugins in ${dir:-~/.claude}; $plugin not checked" >&2
+			continue
+		fi
+		if [ "$enabled" = true ]; then
+			claude_in "$dir" plugin disable "$plugin" > /dev/null ||
+				echo "claude_plugin_disable: disabling $plugin in ${dir:-~/.claude} failed" >&2
+		fi
 	done < <(claude_config_dirs)
 }
 
