@@ -265,15 +265,19 @@ function apt_get {
 
 function apt_install_extra {
 	# apt_install_extra PACKAGE...: install packages that are nice to have,
-	# but only if that upgrades nothing that is already installed. On a host
-	# that follows testing or unstable a new package can need a newer
-	# library or daemon: systemd-coredump took systemd itself from 262 to 263
-	# (and restarted udev and resolved) on 2026-12-24. When to upgrade the
+	# but only if that upgrades or removes nothing that is already installed.
+	# On a host that follows testing or unstable a new package can need a
+	# newer library or daemon: systemd-coredump took systemd itself from 262
+	# to 263 (and restarted udev and resolved) on 2026-12-24. Or it can need
+	# a renamed library, and apt -y removes the old one. When to upgrade the
 	# system is the host's business, not a side effect of this script.
 	# Never fails: it says why it did nothing instead.
-	local pkg missing=() plan upgrades
+	local pkg status missing=() plan upgrades
 	for pkg in "$@"; do
-		if [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>&1)" != "ii " ]; then
+		# One "ii " per architecture it is installed for ("ii ii " for a
+		# Multi-Arch: same package on two).
+		status=$(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>&1) || true
+		if [[ $status != "ii "* ]]; then
 			missing+=("$pkg")
 		fi
 	done
@@ -281,14 +285,15 @@ function apt_install_extra {
 		return 0
 	fi
 	# A simulation needs no root. "Inst NAME [OLD] (NEW ...)" is an upgrade
-	# of an installed package; a new one has no [OLD].
+	# of an installed package (a new one has no [OLD]); "Remv NAME [OLD]" a
+	# removal.
 	if ! plan=$(apt-get -s install "${missing[@]}" < /dev/null); then
 		echo "apt_install_extra: apt cannot install ${missing[*]}; skipped" >&2
 		return 0
 	fi
-	upgrades=$(sed -n 's/^Inst \([^ ]*\) \[.*/\1/p' <<< "$plan")
+	upgrades=$(sed -n -e 's/^Inst \([^ ]*\) \[.*/\1/p' -e 's/^Remv \([^ ]*\).*/\1/p' <<< "$plan")
 	if [ -n "$upgrades" ]; then
-		echo "apt_install_extra: not installing ${missing[*]}: it would upgrade" \
+		echo "apt_install_extra: not installing ${missing[*]}: it would upgrade or remove" \
 			"${upgrades//$'\n'/ }; install it after the next upgrade" >&2
 		return 0
 	fi

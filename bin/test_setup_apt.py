@@ -36,11 +36,13 @@ cat "$STUB_PLAN"
 exit "${STUB_PLAN_STATUS:-0}"
 """
 
-# Packages named in $STUB_INSTALLED are installed ("ii "), others not.
+# Packages named in $STUB_INSTALLED are installed ("ii "), others not. NAME:multi
+# is installed for two architectures, for which dpkg-query prints "ii ii ".
 DPKG_QUERY = """#!/bin/sh
 for last; do :; done
 case " $STUB_INSTALLED " in
 *" $last "*) printf 'ii ' ;;
+*" $last:multi "*) printf 'ii ii ' ;;
 *) printf 'un ' ;;
 esac
 """
@@ -120,6 +122,12 @@ Inst systemd [262.2-1] (263-1 Debian:unstable [arm64])
 Inst systemd-coredump (263-1 Debian:unstable [arm64])
 """
 
+REMOVES = """NOTE: This is only a simulation!
+Remv libfoo1 [1.0-1]
+Inst libfoo1t64 (1.0-2 Debian:unstable [amd64])
+Inst build-essential (12.12 Debian:unstable [amd64])
+"""
+
 APT_GET_SUDO = (
     "sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -y"
     " -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
@@ -175,6 +183,21 @@ def main():
             "extra: plans and installs only what is missing",
             calls
             == ["apt-get -s install gitk", APT_GET_SUDO + " install gitk", "stdin=[]"],
+            calls,
+        )
+
+        proc, calls = run(tmp, "apt_install_extra build-essential", plan=REMOVES)
+        check(
+            "extra: skips when it would remove an installed package",
+            calls == ["apt-get -s install build-essential"]
+            and "libfoo1" in proc.stderr,
+            (calls, proc.stderr),
+        )
+
+        proc, calls = run(tmp, "apt_install_extra libc6", installed="libc6:multi")
+        check(
+            "extra: a package installed for two architectures is installed",
+            calls == [],
             calls,
         )
 
