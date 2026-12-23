@@ -62,7 +62,7 @@ cd ~/github/mithro/rcfiles
 ### Additional Directories
 
 - **`gdb/`** - GDB debugger configuration with gdb-dashboard
-- **`awesome/`** - Awesome window manager configuration (desktop only)
+- **`awesome/`** - Awesome window manager configuration (installed only by `./setup.sh awesome`)
 - **`python/`** - Python utility libraries
 - **`ack/`** - Ack search tool configuration
 - **`other/`** - Miscellaneous configuration files

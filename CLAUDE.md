@@ -40,6 +40,8 @@ This script:
 8. Clones `~/github/mithro/dot-claude` and runs its `install.py`, which links the Claude Code configuration into `~/.claude`
 9. Links utilities from `bin/` to `~/bin/`
 
+The awesome window manager (`awesome/setup.sh`, some sixty desktop packages) is not part of the full run: `./setup.sh awesome` installs it.
+
 ## Architecture
 
 ### Configuration Linking System
@@ -63,7 +65,7 @@ The `linkit()` function in `setup.sh` implements a hostname-aware configuration 
 - `kitty/`: kitty terminal config; `ssh.conf` (symlinked to `~/.config/kitty/ssh.conf` by `kitty_conf()`) sets `share_connections no` so the ssh kitten doesn't override the `~/.ssh/config` ControlPath with its own `-o ControlPath=$XDG_RUNTIME_DIR/kssh-*` command-line injection; `select_word.py` (symlinked next to it) is a kitten for the double click bindings that selects a word without its trailing periods, turned on by two `mouse_map` lines in the unmanaged `kitty.conf` (see its docstring; tests in `bin/test_kitty_select_word.py`)
 - `bin/`: Utility scripts symlinked to `~/bin/`
 - `gdb/`: GDB configuration including gdb-dashboard submodule
-- `awesome/`: Awesome window manager configuration (for desktop systems)
+- `awesome/`: Awesome window manager configuration, installed only by `./setup.sh awesome`
 - `python/`: Python utility libraries
 - `other/`, `package/`, `ack/`, `kicad/`, `munin/`, `xorg/`: Additional configuration directories
 

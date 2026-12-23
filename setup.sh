@@ -1287,6 +1287,14 @@ function claude_update {
 # Fix permissions
 umask 022
 
+function awesome {
+	# The awesome window manager and the GNOME panel session around it
+	# (awesome/setup.sh). Run by name only, `./setup.sh awesome`: it installs
+	# some sixty desktop packages, which a desktop needs only if it is to run
+	# awesome.
+	(cd "$RCFILES/awesome" && ./setup.sh)
+}
+
 # With arguments, run only the named steps (the function names below) and stop,
 # e.g. after a change to one unit on a host where nothing else should be redone
 # or restarted:
@@ -1341,13 +1349,6 @@ tmux_saver
 claude_sessions_backup
 claude_update
 claude_remote_control
-
-if [ $SERVER -ne 1 ]; then
-	(
-		cd awesome
-		./setup.sh
-	)
-fi
 
 # Run the Ubuntu version specific setup.
 #(
