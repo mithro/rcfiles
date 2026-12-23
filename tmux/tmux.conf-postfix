@@ -68,5 +68,14 @@ if-shell "test -x ~/rcfiles/tmux/plugins/tpm/tpm" \
 # (save, background) and prefix+M-r (restore --merge). Sourced AFTER the tpm
 # loader so its bindings are the final word on those keys. Hosts without
 # go-tmux-saver simply skip it.
+#
+# The snippet appends its freshness segment to status-right only while
+# @gts_freshness_installed is unset, so that re-sourcing does not add it twice.
+# But this config has already reset status-right above (tmux.conf and the host
+# parts), and the marker survives a reload, so on a reload (`./setup.sh
+# tmux_conf`, bin/tmux-reload-config) the segment would be dropped for good.
+# Clearing the marker here, after the reset, makes the snippet add it back
+# exactly once.
+set -gu @gts_freshness_installed
 if-shell "test -r ~/.config/go-tmux-saver/tmux.conf" \
     "source-file ~/.config/go-tmux-saver/tmux.conf"

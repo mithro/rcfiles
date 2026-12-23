@@ -344,7 +344,9 @@ function tmux_conf {
 		command tmux -L main source-file ~/.tmux.conf \
 			|| echo "Warning: tmux -L main could not read ~/.tmux.conf" >&2
 	else
-		echo "No tmux -L main server running; it reads ~/.tmux.conf when it starts"
+		# Usually no server is running, but has-session also fails on e.g. a
+		# client/server version mismatch; its own error is printed above.
+		echo "tmux -L main not reloaded (no server running?); a server reads ~/.tmux.conf when it starts"
 	fi
 }
 
