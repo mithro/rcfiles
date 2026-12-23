@@ -364,9 +364,11 @@ function tmux_plugins {
 	# If a tmux server is already running it may predate the plugin
 	# config; re-source so TMUX_PLUGIN_MANAGER_PATH is set on the server
 	# BEFORE installing. Otherwise tpm falls back to its own parent dir
-	# and clones plugins INSIDE this repo. Errors (e.g. no server
-	# running) are expected and non-fatal.
-	tmux source-file ~/.tmux.conf || true
+	# and clones plugins INSIDE this repo. Only where that server's socket
+	# exists: with no server, tmux would only print an error.
+	if [ -S "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default" ]; then
+		tmux source-file ~/.tmux.conf || true
+	fi
 
 	# Headless install of @plugin entries into ~/.tmux/plugins/.
 	# Needs network; failure is non-fatal -- install later with prefix+I.
