@@ -54,6 +54,7 @@ The `linkit()` function in `setup.sh` implements a hostname-aware configuration 
 ### Directory Structure
 
 - `bash/`: Bash configuration with main `bash_aliases` file and additional scripts in `bash/include/`
+- `bash/bash_profile` (`~/.bash_profile`) and `zsh/zshenv` (`~/.zshenv`): a plain `claude` runs claude-profile's launcher (`~/.local/claude-profile/bin/claude`, made by the claude_profile step) in every shell. `bash/include/path` puts that directory first for an interactive bash, but Debian's `~/.profile` sources `~/.bashrc` and then puts `~/bin` and `~/.local/bin` (Claude Code's own `claude`) back in front, so a login bash reads `~/.profile` and then `bash/include/path` again through `~/.bash_profile`. zsh is the login shell on the servers: `~/.zshenv` is the only file of the user's that the zsh ssh runs a command in reads (the ten64s also have a root-owned `/usr/local/bin/claude` linking to Claude Code's). Test with `bin/test_login_path.py`
 - `bash/completion/`: Tab completion for `claude`, `claude-teleport`, `claude-resume` and `tmux`, lazy-loaded via `~/.local/share/bash-completion/completions/`. Option lists are never hand-written: `bin/claude-complete` asks the installed binaries. See `bash/completion/README.md`; test with `bin/test_completions.py`
 - `git/`: Git configuration (`gitconfig`, `gitignore`)
 - `vim/`: Vim configuration with Pathogen plugin manager and multiple plugins as git submodules in `vim/bundle/`

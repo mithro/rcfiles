@@ -29,11 +29,14 @@ cd ~/github/mithro/rcfiles
 
 - **`bash/`** - Bash configuration with aliases and environment setup
   - `bash_aliases` - Main alias file
+  - `bash_profile` - `~/.bash_profile`: a login bash reads `~/.profile`, then `bash/include/path`, so claude-profile's `claude` stays first (Debian's `~/.profile` puts `~/.local/bin` back in front)
   - `bash/completion/` - Tab completion for `claude`, `claude-teleport`, `claude-resume` and `tmux` (see its README)
   - `bash/include/` - Additional bash scripts sourced at startup
     - `commands-log` - Logs all bash commands with timestamps
     - `go` - Go language environment setup
     - `kicad-env.sh` - KiCad environment variables
+
+- **`zsh/`** - `zshenv` (`~/.zshenv`): read by every zsh, the one ssh runs a command in too; puts PATH as `bash/include/path` does, claude-profile's `claude` first
 
 - **`ssh/`** - SSH client configuration
   - `config` - SSH client configuration with ControlMaster, host definitions
