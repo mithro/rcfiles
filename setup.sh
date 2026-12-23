@@ -329,15 +329,23 @@ function tmux_plugins {
 		|| echo "Warning: tmux plugin install failed (no network?)" >&2
 }
 
-# Regenerate ~/.tmux.conf and make every running tmux server of this user
-# (`tmux -L main` included) read it. The full run links it with `linkit tmux`
-# below and leaves running servers alone; run this step on its own after a
-# change to tmux/tmux.conf*:
+# Regenerate ~/.tmux.conf and make the persistent tmux server
+# (`tmux -L main`, tmux-server.service) read it. The full run links it with
+# `linkit tmux` below and leaves running servers alone; run this step on its
+# own after a change to tmux/tmux.conf*:
 #   ./setup.sh tmux_conf
+# Only `main` is reloaded: the other sockets are mostly throwaway servers
+# that tests and review sessions start with their own settings, and loading
+# this config (plugins included) into those could upset them. To reload every
+# server, run bin/tmux-reload-config.
 function tmux_conf {
 	linkit tmux
-	python3 "$RCFILES/bin/tmux-reload-config" \
-		|| echo "Warning: could not reload the running tmux servers" >&2
+	if command tmux -L main has-session; then
+		command tmux -L main source-file ~/.tmux.conf \
+			|| echo "Warning: tmux -L main could not read ~/.tmux.conf" >&2
+	else
+		echo "No tmux -L main server running; it reads ~/.tmux.conf when it starts"
+	fi
 }
 
 function crontab {
