@@ -247,6 +247,55 @@ function ssh {
 	fi
 }
 
+function apt_get {
+	# apt_get ARGS...: `sudo apt-get ARGS` that never stops to ask. setup.sh
+	# often runs with no one to answer (over ssh, stdin /dev/null), and a
+	# question there is answered by end of file: dpkg then gives up and leaves
+	# the package half configured, as systemd was on ten64.monarto on
+	# 2026-12-24 over a locally changed /etc/systemd/system.conf. So: -y for
+	# apt's own questions; for a configuration file, dpkg's own default
+	# answers (keep one changed here, take the new one where it was not);
+	# needrestart only lists what would want a restart.
+	sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+		apt-get -y \
+		-o Dpkg::Options::=--force-confdef \
+		-o Dpkg::Options::=--force-confold \
+		"$@" < /dev/null
+}
+
+function apt_install_extra {
+	# apt_install_extra PACKAGE...: install packages that are nice to have,
+	# but only if that upgrades nothing that is already installed. On a host
+	# that follows testing or unstable a new package can need a newer
+	# library or daemon: systemd-coredump took systemd itself from 262 to 263
+	# (and restarted udev and resolved) on 2026-12-24. When to upgrade the
+	# system is the host's business, not a side effect of this script.
+	# Never fails: it says why it did nothing instead.
+	local pkg missing=() plan upgrades
+	for pkg in "$@"; do
+		if [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>&1)" != "ii " ]; then
+			missing+=("$pkg")
+		fi
+	done
+	if [ ${#missing[@]} -eq 0 ]; then
+		return 0
+	fi
+	# A simulation needs no root. "Inst NAME [OLD] (NEW ...)" is an upgrade
+	# of an installed package; a new one has no [OLD].
+	if ! plan=$(apt-get -s install "${missing[@]}" < /dev/null); then
+		echo "apt_install_extra: apt cannot install ${missing[*]}; skipped" >&2
+		return 0
+	fi
+	upgrades=$(sed -n 's/^Inst \([^ ]*\) \[.*/\1/p' <<< "$plan")
+	if [ -n "$upgrades" ]; then
+		echo "apt_install_extra: not installing ${missing[*]}: it would upgrade" \
+			"${upgrades//$'\n'/ }; install it after the next upgrade" >&2
+		return 0
+	fi
+	apt_get install "${missing[@]}" ||
+		echo "apt_install_extra: installing ${missing[*]} failed" >&2
+}
+
 function ppa {
 	if [ ! -e /etc/apt/sources.list.d/mithro-personal-lucid.list ]; then
 		while true; do
@@ -276,7 +325,7 @@ EOF
 }
 
 function pkgs {
-	sudo apt-get -y install \
+	apt_get install \
 		ascii \
 		bash-completion \
 		bpython \
@@ -295,12 +344,12 @@ function pkgs {
 		zsh
 
 	# Core dump capture for debugging ssh-agent-mux crashes (soft dependency)
-	sudo apt-get -y install systemd-coredump || true
+	apt_install_extra systemd-coredump
 
 #		iprint \
 
 	if [ $SERVER -ne 1 ]; then
-		sudo apt-get -y install \
+		apt_get install \
 			gitk
 	fi
 }
@@ -373,8 +422,8 @@ function gh_install {
 	echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
 
 	# Update and install
-	sudo apt-get update
-	sudo apt-get -y install gh
+	apt_get update
+	apt_get install gh
 }
 
 function tmux_pkg {
@@ -439,13 +488,13 @@ function tmux_pkg {
 	# this point, including tmux_persistence and tmux_saver -- the units that
 	# actually make tmux usable. Remove the source again so a broken repo does
 	# not wedge every later apt-get on the machine.
-	if ! sudo apt-get update; then
+	if ! apt_get update; then
 		echo "tmux_pkg: apt-get update failed, keeping distro tmux" >&2
 		sudo rm -f /etc/apt/sources.list.d/tmux.sources
-		sudo apt-get update || true
+		apt_get update || true
 		return 0
 	fi
-	sudo apt-get -y install tmux \
+	apt_get install tmux \
 		|| echo "tmux_pkg: install failed, keeping distro tmux" >&2
 }
 
@@ -675,8 +724,8 @@ function claude_profile {
 			| sudo tee /etc/apt/sources.list.d/go-claude-profile.sources > /dev/null
 	fi
 	# Non-fatal, like tmux_saver: a failed update must not stop the rest.
-	sudo apt-get update || true
-	if ! sudo apt-get -y install claude-profile; then
+	apt_get update || true
+	if ! apt_get install claude-profile; then
 		echo "claude_profile: install failed, skipping setup" >&2
 		return 0
 	fi
@@ -726,8 +775,8 @@ function claude_teleport {
 	fi
 
 	# Update and install (apt-get install upgrades to the newest published).
-	sudo apt-get update
-	sudo apt-get -y install claude-teleport
+	apt_get update
+	apt_get install claude-teleport
 }
 
 PLAYWRIGHT_MCP_VERSION=0.0.82
@@ -1041,14 +1090,14 @@ function tmux_saver {
 		sudo rm -f /etc/apt/keyrings/mithro-go-tmux-saver.gpg
 		# Non-fatal: remove the source again rather than leave a broken one
 		# wedging every later apt-get on the machine.
-		if ! sudo apt-get update; then
+		if ! apt_get update; then
 			echo "tmux_saver: apt-get update failed, skipping install" >&2
 			sudo rm -f /etc/apt/sources.list.d/go-tmux-saver.sources
-			sudo apt-get update || true
+			apt_get update || true
 			return 0
 		fi
 	fi
-	if ! sudo apt-get -y install go-tmux-saver; then
+	if ! apt_get install go-tmux-saver; then
 		echo "tmux_saver: install failed, skipping setup" >&2
 		return 0
 	fi
