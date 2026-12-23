@@ -25,6 +25,9 @@ YAMLLINT := $(VENV)/bin/yamllint
 SHELLCHECK := $(VENV)/bin/shellcheck
 PYTHON := $(VENV)/bin/python
 
+# Python programs with no .py suffix, which the bin/*.py glob below misses.
+PY_SCRIPTS := bin/claude-complete
+
 # Default target - show help
 help:
 	@echo "Available targets:"
@@ -107,22 +110,25 @@ test: $(VENV_STAMP)
 # git ls-files enumerates precisely what CI checks out. It honours .gitignore
 # and omits submodule contents, which is what the old -path exclusions
 # (vim/bundle, gdb/gdb-dashboard, tmux/plugins/tpm) were doing by hand.
+# bash/completion/* are extensionless (named for the command they complete),
+# so the globs cannot catch them: name the two bash files outright.
 shellcheck: | $(VENV_STAMP)
 	@echo "Running ShellCheck..."
 	@git ls-files -z '*.sh' '*.bash' \
 		| xargs -0 --no-run-if-empty $(SHELLCHECK) --severity=warning
+	@$(SHELLCHECK) --severity=warning bash/completion/claude bash/completion/tmux
 	@echo "✓ ShellCheck passed"
 
 # Python linting with ruff
 python-lint: | $(VENV_STAMP)
 	@echo "Running ruff linter..."
-	@$(RUFF) check python/ bin/*.py backup/*.py --exclude vim/ --exclude gdb/
+	@$(RUFF) check python/ bin/*.py $(PY_SCRIPTS) backup/*.py --exclude vim/ --exclude gdb/
 	@echo "✓ Python linting passed"
 
 # Python formatting check with ruff
 python-format: | $(VENV_STAMP)
 	@echo "Checking Python formatting..."
-	@$(RUFF) format --check python/ bin/*.py backup/*.py --exclude vim/ --exclude gdb/
+	@$(RUFF) format --check python/ bin/*.py $(PY_SCRIPTS) backup/*.py --exclude vim/ --exclude gdb/
 	@echo "✓ Python formatting check passed"
 
 # Auto-format Python files with ruff
