@@ -17,6 +17,7 @@ candidates with every `--flag` the binary's own --help mentions.
 """
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -341,6 +342,10 @@ def test_redirections():
         "redirect: ordinary words pass through",
         S(["c", "-p", "hi", ""], 3) == (["c", "-p", "hi", ""], 3, None),
     )
+    check(
+        "redirect: a cword past the end is clamped",
+        S(["c", "foo"], 9) == (["c", "foo", ""], 2, None),
+    )
 
 
 def test_sessions():
@@ -390,6 +395,19 @@ def test_sessions():
                 [s for s, _ in cc.sessions("", "-p1")] == [a],
             )
             check("sessions: prefix", [s for s, _ in cc.sessions("bbbb")] == [b])
+            # A live session's registry name is user-chosen text: a newline in
+            # it must not become an extra candidate line in the rendering.
+            os.makedirs(os.path.join(tmp, "sessions"), exist_ok=True)
+            with open(
+                os.path.join(tmp, "sessions", "x.json"), "w", encoding="utf-8"
+            ) as fh:
+                json.dump({"sessionId": b, "name": "two\nlines"}, fh)
+            desc = dict(cc.sessions(""))[b]
+            check(
+                "sessions: a newline in a live name cannot add a candidate",
+                "\n" not in desc and "two lines" in desc,
+                repr(desc),
+            )
             r = cc.complete_resume(["claude-resume", ""], 1)
             check(
                 "claude-resume: offers sessions unsorted",
@@ -618,6 +636,20 @@ def test_bash():
                 got == [],
                 got,
             )
+            # The cursor touching the operator: readline's word is the
+            # operator itself, and what it inserts lands after it.
+            got = bash_complete("claude", "claude", ">", cwd=tmp, line="claude >")
+            check(
+                "bash claude: Tab touching > offers every file",
+                sorted(got) == ["file.json", "subdir"],
+                got,
+            )
+            got = bash_complete("claude", "claude", "2", ">", cwd=tmp, line="claude 2>")
+            check(
+                "bash claude: Tab touching 2> offers every file",
+                sorted(got) == ["file.json", "subdir"],
+                got,
+            )
         else:
             skip("bash claude", "claude not installed")
 
@@ -626,10 +658,26 @@ def test_bash():
             check("bash teleport: loads via its symlink", got == ["--state"], got)
             got = bash_complete("claude-teleport", "claude-teleport", "--state", "sus")
             check("bash teleport: flag value", got == ["suspended"], got)
-            got = bash_complete("claude-teleport", "claude-teleport", "--to", "localh")
+            # A controlled HOME pins that known hosts really are offered,
+            # whatever this machine's own ~/.ssh holds.
+            hosts_home = os.path.join(tmp, "hosthome")
+            os.makedirs(os.path.join(hosts_home, ".ssh"))
+            with open(
+                os.path.join(hosts_home, ".ssh", "known_hosts"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write(
+                    "testhost-alpha ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAA"
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+                )
+            got = bash_complete(
+                "claude-teleport", "claude-teleport", "--to", "testhost-al",
+                env_extra={"HOME": hosts_home},
+            )  # fmt: skip
             check(
-                "bash teleport: ssh host completion runs",
-                not any(g.startswith("<rc=") for g in got),
+                "bash teleport: a known ssh host is offered",
+                "testhost-alpha" in got,
                 got,
             )
         else:
@@ -735,6 +783,24 @@ def test_bash_tmux():
 
     TMUX_TMPDIR moves the default socket into a temp dir, so this never sees
     (or touches) anybody's real sessions and behaves the same in CI."""
+    # Without bash-completion's >= 2.12 API the file must register nothing at
+    # all: a sourced upstream would answer every <TAB> with "command not
+    # found". This needs no bash-completion, so it runs even where the rest
+    # of the layer is skipped.
+    p = subprocess.run(
+        ["bash", "--norc", "--noprofile", "-c",
+         'source "$REPO/bash/completion/tmux"; complete -p tmux'],
+        capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, REPO=REPO), check=False,
+    )  # fmt: skip
+    check(
+        "bash tmux: registers nothing without the bash-completion API",
+        p.returncode != 0
+        and not p.stdout
+        and p.stderr.strip().endswith("no completion specification"),
+        f"rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"[:200],
+    )
+
     if not os.path.exists(BASH_COMPLETION):
         return skip("bash tmux", "bash-completion not installed")
     with open(BASH_COMPLETION, encoding="utf-8") as fh:

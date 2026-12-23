@@ -52,6 +52,13 @@ _claude_complete()
         compopt -o filenames
         local kind=-f
         [[ $dirs ]] && kind=-d
+        # The word may be the redirection operator itself (claude 2><TAB>):
+        # readline inserts after the > wordbreak, so complete against what
+        # follows the operator — nothing. (No =~ here: it would overwrite the
+        # shell's BASH_REMATCH.)
+        case ${cur#"${cur%%[!0-9]*}"} in
+            ">" | ">>" | "<" | "<>" | ">|" | "&>" | "&>>") cur='' ;;
+        esac
         mapfile -t -O "${#COMPREPLY[@]}" COMPREPLY < <(compgen "$kind" -- "$cur")
     fi
     if [[ $hosts ]]; then

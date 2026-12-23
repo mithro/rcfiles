@@ -198,6 +198,7 @@ def strip_redirections(words, cword, line=None):
     here-document's delimiter, a here-string) that nothing can offer."""
     if cword < 1 or not words:
         return list(words), cword, None
+    cword = min(cword, len(words))  # a caller's count, not to be trusted
     glued = glued_words(words, line)
     cur = words[cword] if cword < len(words) else ""
     out = [words[0]]
@@ -492,7 +493,11 @@ def sessions(prefix, project=None):
     live = live_sessions()
     out = []
     for mtime, sid, path in found[:SESSION_LIMIT]:
-        title = (live.get(sid) or {}).get("name") or transcript_title(path)
+        name = (live.get(sid) or {}).get("name")
+        # The registry name is user-chosen text: fold it onto one line, or a
+        # newline in it would come out as an extra candidate.
+        title = " ".join(name.split()) if isinstance(name, str) else ""
+        title = title or transcript_title(path)
         bits = [age(mtime)]
         if sid in live:
             bits.append("live")
