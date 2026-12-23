@@ -1244,6 +1244,7 @@ linkit git
 linkit other
 linkit package
 linkit tmux
+linkit zsh
 linkit vim
 
 pkgs
