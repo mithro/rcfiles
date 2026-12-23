@@ -39,6 +39,7 @@ This script:
 7. Sets up SSH keys (either from a private git repository or generates local keys)
 8. Clones `~/github/mithro/dot-claude` and runs its `install.py`, which links the Claude Code configuration into `~/.claude`
 9. Links utilities from `bin/` to `~/bin/`
+10. Builds YouCompleteMe's `ycm_core` for the Python that the host's Vim embeds (`vim_ycm`; it installs `vim-nox` where Vim has no Python 3). `vim/vimrc` leaves YouCompleteMe out wherever it is not built, so Vim starts without complaint before the build
 
 The awesome window manager (`awesome/setup.sh`, some sixty desktop packages) is not part of the full run: `./setup.sh awesome` installs it.
 

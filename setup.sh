@@ -1287,6 +1287,75 @@ function claude_update {
 # Fix permissions
 umask 022
 
+function vim_python {
+	# vim_python: print "X.Y SUFFIX" for the Python 3 that this host's Vim
+	# embeds (SUFFIX as in ycm_core.cpython-314-x86_64-linux-gnu.so), or
+	# nothing for a Vim without Python 3.
+	local out
+	mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+	out=$(mktemp -p "${XDG_CACHE_HOME:-$HOME/.cache}" vim-python.XXXXXX)
+	vim -N -u NONE -i NONE -es \
+		-c "py3 import sys, sysconfig; open('$out', 'w').write('%d.%d %s' % (sys.version_info[0], sys.version_info[1], sysconfig.get_config_var('EXT_SUFFIX')))" \
+		-c 'qa!' < /dev/null > /dev/null || true
+	cat "$out"
+	rm -f "$out"
+}
+
+function vim_ycm {
+	# YouCompleteMe (vim/bundle/YouCompleteMe) has a compiled part, ycm_core,
+	# which must be built for the Python that this host's Vim embeds, and
+	# rebuilt when YouCompleteMe moves on. vim/vimrc leaves the plugin out
+	# where it is not built, instead of having it complain at every start;
+	# this step builds it where it is missing or older than YouCompleteMe
+	# expects (the check YouCompleteMe makes itself: ycmd's CORE_VERSION).
+	# The build takes minutes, and longer on the ten64s.
+	local ycm="$RCFILES/vim/bundle/YouCompleteMe" py ext
+	local ycmd="$ycm/third_party/ycmd"
+	if [ ! -f "$ycm/install.py" ]; then
+		echo "vim_ycm: $ycm is not checked out; run the submodules step" >&2
+		return 0
+	fi
+
+	# A Vim without Python 3 (Debian's vim.basic) cannot run it at all.
+	# vim-nox is the same terminal Vim with Python 3; the vim alternative
+	# then points at it.
+	if [ -z "$(vim_python)" ]; then
+		apt_install_extra vim-nox
+	fi
+	read -r py ext < <(vim_python) || true
+	if [ -z "$py" ]; then
+		echo "vim_ycm: this Vim has no Python 3; YouCompleteMe stays off" >&2
+		return 0
+	fi
+
+	# ycm_core.YcmCoreVersion() against ycmd's CORE_VERSION, as YouCompleteMe
+	# itself checks before it starts ("YCM core library too old").
+	if [ -f "$ycmd/ycm_core$ext" ] &&
+		[ "$(cd "$ycmd" && "python$py" -c 'import ycm_core; print(ycm_core.YcmCoreVersion())' 2>&1)" = "$(cat "$ycmd/CORE_VERSION")" ]; then
+		return 0
+	fi
+
+	echo "Building YouCompleteMe for Python $py ..."
+	apt_install_extra cmake build-essential "python$py-dev"
+	local tool
+	# python3.X-config comes with python3.X-dev, the headers the build needs.
+	for tool in cmake g++ "python$py" "python$py-config"; do
+		if ! command -v "$tool" > /dev/null; then
+			echo "vim_ycm: $tool is missing; YouCompleteMe stays off" >&2
+			return 0
+		fi
+	done
+	# The build's scratch files go to TMPDIR; keep them off /tmp (often RAM).
+	local build="${XDG_CACHE_HOME:-$HOME/.cache}/rcfiles-ycm-build"
+	mkdir -p "$build"
+	# --clangd-completer also downloads clangd for C and C++ (YouCompleteMe
+	# publishes it for x86_64 and aarch64). Python completion needs nothing
+	# more than ycm_core.
+	(cd "$ycm" && TMPDIR="$build" "python$py" ./install.py --clangd-completer) ||
+		echo "vim_ycm: building YouCompleteMe failed; see above. It stays off until it builds" >&2
+	rm -rf "$build"
+}
+
 function awesome {
 	# The awesome window manager and the GNOME panel session around it
 	# (awesome/setup.sh). Run by name only, `./setup.sh awesome`: it installs
@@ -1349,6 +1418,7 @@ tmux_saver
 claude_sessions_backup
 claude_update
 claude_remote_control
+vim_ycm
 
 # Run the Ubuntu version specific setup.
 #(
