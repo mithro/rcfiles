@@ -1307,8 +1307,9 @@ function vim_python {
 	local out
 	mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
 	out=$(mktemp -p "${XDG_CACHE_HOME:-$HOME/.cache}" vim-python.XXXXXX)
-	vim -N -u NONE -i NONE -es \
-		-c "py3 import sys, sysconfig; open('$out', 'w').write('%d.%d %s' % (sys.version_info[0], sys.version_info[1], sysconfig.get_config_var('EXT_SUFFIX')))" \
+	# The path goes through the environment: any character may be in it.
+	VIM_PYTHON_OUT="$out" vim -N -u NONE -i NONE -es \
+		-c "py3 import os, sys, sysconfig; open(os.environ['VIM_PYTHON_OUT'], 'w').write('%d.%d %s' % (sys.version_info[0], sys.version_info[1], sysconfig.get_config_var('EXT_SUFFIX')))" \
 		-c 'qa!' < /dev/null > /dev/null || true
 	cat "$out"
 	rm -f "$out"
@@ -1344,7 +1345,7 @@ function vim_ycm {
 	# ycm_core.YcmCoreVersion() against ycmd's CORE_VERSION, as YouCompleteMe
 	# itself checks before it starts ("YCM core library too old").
 	if [ -f "$ycmd/ycm_core$ext" ] &&
-		[ "$(cd "$ycmd" && "python$py" -c 'import ycm_core; print(ycm_core.YcmCoreVersion())' 2>&1)" = "$(cat "$ycmd/CORE_VERSION")" ]; then
+		[ "$(cd "$ycmd" && "/usr/bin/python$py" -c 'import ycm_core; print(ycm_core.YcmCoreVersion())' 2>&1)" = "$(cat "$ycmd/CORE_VERSION")" ]; then
 		return 0
 	fi
 
@@ -1352,7 +1353,7 @@ function vim_ycm {
 	apt_install_extra cmake build-essential "python$py-dev"
 	local tool
 	# python3.X-config comes with python3.X-dev, the headers the build needs.
-	for tool in cmake g++ "python$py" "python$py-config"; do
+	for tool in cmake g++ "/usr/bin/python$py" "python$py-config"; do
 		if ! command -v "$tool" > /dev/null; then
 			echo "vim_ycm: $tool is missing; YouCompleteMe stays off" >&2
 			return 0
@@ -1364,7 +1365,7 @@ function vim_ycm {
 	# --clangd-completer also downloads clangd for C and C++ (YouCompleteMe
 	# publishes it for x86_64 and aarch64). Python completion needs nothing
 	# more than ycm_core.
-	(cd "$ycm" && TMPDIR="$build" "python$py" ./install.py --clangd-completer) ||
+	(cd "$ycm" && TMPDIR="$build" "/usr/bin/python$py" ./install.py --clangd-completer) ||
 		echo "vim_ycm: building YouCompleteMe failed; see above. It stays off until it builds" >&2
 	rm -rf "$build"
 }
