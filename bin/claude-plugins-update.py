@@ -33,7 +33,13 @@ def user_plugins(claude):
         capture_output=True,
         text=True,
     ).stdout
-    return [p["id"] for p in json.loads(out) if p.get("scope") == "user"]
+    # Claude Code's built-in plugins (NAME@builtin) come with Claude Code and
+    # update with it; `plugin update` answers "not found" for each of them.
+    return [
+        p["id"]
+        for p in json.loads(out)
+        if p.get("scope") == "user" and not p["id"].endswith("@builtin")
+    ]
 
 
 def main():

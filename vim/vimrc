@@ -42,6 +42,14 @@ au BufNewFile,BufRead *.cc setlocal et ts=4 sw=4 sts=4
 au BufNewFile,BufRead *.cpp setlocal et ts=4 sw=4 sts=4
 au BufNewFile,BufRead *.rst setlocal et ts=4 sw=4 sts=4
 
+" YouCompleteMe needs a Vim with Python 3 and its ycm_core built for that
+" Python (setup.sh's vim_ycm step builds it). Without them it complains at
+" every start, so leave it out until they are there.
+let s:ycm_core = expand('~/rcfiles/vim/bundle/YouCompleteMe/third_party/ycmd/ycm_core')
+if !has('python3') || !filereadable(s:ycm_core . py3eval('__import__("sysconfig").get_config_var("EXT_SUFFIX")'))
+  let g:pathogen_blacklist = get(g:, 'pathogen_blacklist', []) + ['YouCompleteMe']
+endif
+
 " Setup pathogen
 source ~/rcfiles/vim/bundle/vim-pathogen/autoload/pathogen.vim
 execute pathogen#infect('~/rcfiles/vim/bundle/{}')
@@ -51,8 +59,6 @@ source ~/rcfiles/vim/go.vim
 source ~/rcfiles/vim/gotags.vim
 source ~/rcfiles/vim/syntastic.vim
 source ~/rcfiles/vim/statusline.vim
-
-source ~/github/stfl/meson.vim/syntax/meson.vim
 
 " Turn on plugins
 filetype plugin indent on

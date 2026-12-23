@@ -247,6 +247,60 @@ function ssh {
 	fi
 }
 
+function apt_get {
+	# apt_get ARGS...: `sudo apt-get ARGS` that never stops to ask. setup.sh
+	# often runs with no one to answer (over ssh, stdin /dev/null), and a
+	# question there is answered by end of file: dpkg then gives up and leaves
+	# the package half configured, as systemd was on ten64.monarto on
+	# 2026-12-24 over a locally changed /etc/systemd/system.conf. So: -y for
+	# apt's own questions; for a configuration file, dpkg's own default
+	# answers (keep one changed here, take the new one where it was not);
+	# needrestart only lists what would want a restart.
+	sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+		apt-get -y \
+		-o Dpkg::Options::=--force-confdef \
+		-o Dpkg::Options::=--force-confold \
+		"$@" < /dev/null
+}
+
+function apt_install_extra {
+	# apt_install_extra PACKAGE...: install packages that are nice to have,
+	# but only if that upgrades or removes nothing that is already installed.
+	# On a host that follows testing or unstable a new package can need a
+	# newer library or daemon: systemd-coredump took systemd itself from 262
+	# to 263 (and restarted udev and resolved) on 2026-12-24. Or it can need
+	# a renamed library, and apt -y removes the old one. When to upgrade the
+	# system is the host's business, not a side effect of this script.
+	# Never fails: it says why it did nothing instead.
+	local pkg status missing=() plan upgrades
+	for pkg in "$@"; do
+		# One "ii " per architecture it is installed for ("ii ii " for a
+		# Multi-Arch: same package on two).
+		status=$(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>&1) || true
+		if [[ $status != "ii "* ]]; then
+			missing+=("$pkg")
+		fi
+	done
+	if [ ${#missing[@]} -eq 0 ]; then
+		return 0
+	fi
+	# A simulation needs no root. "Inst NAME [OLD] (NEW ...)" is an upgrade
+	# of an installed package (a new one has no [OLD]); "Remv NAME [OLD]" a
+	# removal.
+	if ! plan=$(apt-get -s install "${missing[@]}" < /dev/null); then
+		echo "apt_install_extra: apt cannot install ${missing[*]}; skipped" >&2
+		return 0
+	fi
+	upgrades=$(sed -n -e 's/^Inst \([^ ]*\) \[.*/\1/p' -e 's/^Remv \([^ ]*\).*/\1/p' <<< "$plan")
+	if [ -n "$upgrades" ]; then
+		echo "apt_install_extra: not installing ${missing[*]}: it would upgrade or remove" \
+			"${upgrades//$'\n'/ }; install it after the next upgrade" >&2
+		return 0
+	fi
+	apt_get install "${missing[@]}" ||
+		echo "apt_install_extra: installing ${missing[*]} failed" >&2
+}
+
 function ppa {
 	if [ ! -e /etc/apt/sources.list.d/mithro-personal-lucid.list ]; then
 		while true; do
@@ -276,7 +330,7 @@ EOF
 }
 
 function pkgs {
-	sudo apt-get -y install \
+	apt_get install \
 		ascii \
 		bash-completion \
 		bpython \
@@ -295,12 +349,12 @@ function pkgs {
 		zsh
 
 	# Core dump capture for debugging ssh-agent-mux crashes (soft dependency)
-	sudo apt-get -y install systemd-coredump || true
+	apt_install_extra systemd-coredump
 
 #		iprint \
 
 	if [ $SERVER -ne 1 ]; then
-		sudo apt-get -y install \
+		apt_get install \
 			gitk
 	fi
 }
@@ -315,9 +369,13 @@ function tmux_plugins {
 	# If a tmux server is already running it may predate the plugin
 	# config; re-source so TMUX_PLUGIN_MANAGER_PATH is set on the server
 	# BEFORE installing. Otherwise tpm falls back to its own parent dir
-	# and clones plugins INSIDE this repo. Errors (e.g. no server
-	# running) are expected and non-fatal.
-	tmux source-file ~/.tmux.conf || true
+	# and clones plugins INSIDE this repo. A bare `tmux` (tpm's too) talks
+	# to the server in $TMUX when run inside tmux (usually `tmux -L main`),
+	# else to the default socket's: re-source that one, if it is running;
+	# with no server, tmux would only print an error.
+	if [ -n "${TMUX:-}" ] || [ -S "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/default" ]; then
+		tmux source-file ~/.tmux.conf || true
+	fi
 
 	# Headless install of @plugin entries into ~/.tmux/plugins/.
 	# Needs network; failure is non-fatal -- install later with prefix+I.
@@ -373,8 +431,8 @@ function gh_install {
 	echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
 
 	# Update and install
-	sudo apt-get update
-	sudo apt-get -y install gh
+	apt_get update
+	apt_get install gh
 }
 
 function tmux_pkg {
@@ -439,13 +497,13 @@ function tmux_pkg {
 	# this point, including tmux_persistence and tmux_saver -- the units that
 	# actually make tmux usable. Remove the source again so a broken repo does
 	# not wedge every later apt-get on the machine.
-	if ! sudo apt-get update; then
+	if ! apt_get update; then
 		echo "tmux_pkg: apt-get update failed, keeping distro tmux" >&2
 		sudo rm -f /etc/apt/sources.list.d/tmux.sources
-		sudo apt-get update || true
+		apt_get update || true
 		return 0
 	fi
-	sudo apt-get -y install tmux \
+	apt_get install tmux \
 		|| echo "tmux_pkg: install failed, keeping distro tmux" >&2
 }
 
@@ -675,8 +733,8 @@ function claude_profile {
 			| sudo tee /etc/apt/sources.list.d/go-claude-profile.sources > /dev/null
 	fi
 	# Non-fatal, like tmux_saver: a failed update must not stop the rest.
-	sudo apt-get update || true
-	if ! sudo apt-get -y install claude-profile; then
+	apt_get update || true
+	if ! apt_get install claude-profile; then
 		echo "claude_profile: install failed, skipping setup" >&2
 		return 0
 	fi
@@ -715,8 +773,14 @@ function claude_teleport {
 	# Hosts that already carry the repo as an ansible-rendered .sources
 	# (through the apt proxy) must not get a direct mith.ro .list beside it:
 	# that fails the apt_sources role's proxy-bypass assert (same guard as
-	# tmux_saver below).
-	if ! grep -qs 'go-claude-teleport' /etc/apt/sources.list.d/*.sources; then
+	# tmux_saver below). A .list from an earlier hand install counts too: a
+	# second source for the same URL with another keyring path makes apt
+	# refuse every source ("Conflicting values set for option Signed-By"),
+	# as it did on desktop.buddy on 2026-12-24. Commented-out lines do not
+	# count (a release upgrade comments out third-party sources), and nor
+	# does this step's own file, which it rewrites with a fresh key.
+	if ! grep -lsE '^[^#]*go-claude-teleport' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list |
+		grep -qv '^/etc/apt/sources.list.d/go-claude-teleport.list$'; then
 		sudo install -d -m0755 /etc/apt/keyrings
 		curl -fsSL https://mith.ro/go-claude-teleport/go-claude-teleport.gpg \
 			| sudo tee /etc/apt/keyrings/go-claude-teleport.gpg > /dev/null
@@ -726,8 +790,8 @@ function claude_teleport {
 	fi
 
 	# Update and install (apt-get install upgrades to the newest published).
-	sudo apt-get update
-	sudo apt-get -y install claude-teleport
+	apt_get update
+	apt_get install claude-teleport
 }
 
 PLAYWRIGHT_MCP_VERSION=0.0.82
@@ -914,10 +978,23 @@ function claude_mcp_http_in {
 
 function claude_plugin_disable {
 	# claude_plugin_disable PLUGIN: switch PLUGIN off in every config
-	# directory (claude_config_dirs). Harmless where it is not installed.
-	local plugin=$1 dir
+	# directory (claude_config_dirs) where it is installed and still on.
+	# Looking first keeps "already disabled" and "not found" out of the log
+	# for every profile on every run.
+	local plugin=$1 dir list enabled
 	while IFS= read -r dir; do
-		claude_in "$dir" plugin disable "$plugin" > /dev/null || true
+		# Two steps, not a pipe: without pipefail a pipe's status is jq's,
+		# which succeeds on the empty output of a `plugin list` that failed.
+		if ! list=$(claude_in "$dir" plugin list --json) ||
+			! enabled=$(jq -r --arg p "$plugin" \
+				'.[] | select(.id == $p and .scope == "user") | .enabled' <<< "$list"); then
+			echo "claude_plugin_disable: cannot list plugins in ${dir:-~/.claude}; $plugin not checked" >&2
+			continue
+		fi
+		if [ "$enabled" = true ]; then
+			claude_in "$dir" plugin disable "$plugin" > /dev/null ||
+				echo "claude_plugin_disable: disabling $plugin in ${dir:-~/.claude} failed" >&2
+		fi
 	done < <(claude_config_dirs)
 }
 
@@ -1010,7 +1087,9 @@ function tmux_saver {
 
 	# Hosts whose apt sources are ansible-managed (the ten64s) already carry
 	# the repo; don't fight the apt_sources role over the file.
-	if ! grep -qs 'go-tmux-saver' /etc/apt/sources.list.d/*.sources; then
+	# A .list from a hand install counts too, a commented-out line does not
+	# (see claude_teleport).
+	if ! grep -qsE '^[^#]*go-tmux-saver' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; then
 		# Each suite is a SEPARATE flat repository, so the suite is part of the
 		# path -- the repo root has no Release file and apt 404s on it. The
 		# package is a static Go binary depending only on tmux (>= 3.5), so the
@@ -1041,14 +1120,14 @@ function tmux_saver {
 		sudo rm -f /etc/apt/keyrings/mithro-go-tmux-saver.gpg
 		# Non-fatal: remove the source again rather than leave a broken one
 		# wedging every later apt-get on the machine.
-		if ! sudo apt-get update; then
+		if ! apt_get update; then
 			echo "tmux_saver: apt-get update failed, skipping install" >&2
 			sudo rm -f /etc/apt/sources.list.d/go-tmux-saver.sources
-			sudo apt-get update || true
+			apt_get update || true
 			return 0
 		fi
 	fi
-	if ! sudo apt-get -y install go-tmux-saver; then
+	if ! apt_get install go-tmux-saver; then
 		echo "tmux_saver: install failed, skipping setup" >&2
 		return 0
 	fi
@@ -1221,6 +1300,84 @@ function claude_update {
 # Fix permissions
 umask 022
 
+function vim_python {
+	# vim_python: print "X.Y SUFFIX" for the Python 3 that this host's Vim
+	# embeds (SUFFIX as in ycm_core.cpython-314-x86_64-linux-gnu.so), or
+	# nothing for a Vim without Python 3.
+	local out
+	mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+	out=$(mktemp -p "${XDG_CACHE_HOME:-$HOME/.cache}" vim-python.XXXXXX)
+	# The path goes through the environment: any character may be in it.
+	VIM_PYTHON_OUT="$out" vim -N -u NONE -i NONE -es \
+		-c "py3 import os, sys, sysconfig; open(os.environ['VIM_PYTHON_OUT'], 'w').write('%d.%d %s' % (sys.version_info[0], sys.version_info[1], sysconfig.get_config_var('EXT_SUFFIX')))" \
+		-c 'qa!' < /dev/null > /dev/null || true
+	cat "$out"
+	rm -f "$out"
+}
+
+function vim_ycm {
+	# YouCompleteMe (vim/bundle/YouCompleteMe) has a compiled part, ycm_core,
+	# which must be built for the Python that this host's Vim embeds, and
+	# rebuilt when YouCompleteMe moves on. vim/vimrc leaves the plugin out
+	# where it is not built, instead of having it complain at every start;
+	# this step builds it where it is missing or older than YouCompleteMe
+	# expects (the check YouCompleteMe makes itself: ycmd's CORE_VERSION).
+	# The build takes minutes, and longer on the ten64s.
+	local ycm="$RCFILES/vim/bundle/YouCompleteMe" py ext
+	local ycmd="$ycm/third_party/ycmd"
+	if [ ! -f "$ycm/install.py" ]; then
+		echo "vim_ycm: $ycm is not checked out; run the submodules step" >&2
+		return 0
+	fi
+
+	# A Vim without Python 3 (Debian's vim.basic) cannot run it at all.
+	# vim-nox is the same terminal Vim with Python 3; the vim alternative
+	# then points at it.
+	if [ -z "$(vim_python)" ]; then
+		apt_install_extra vim-nox
+	fi
+	read -r py ext < <(vim_python) || true
+	if [ -z "$py" ]; then
+		echo "vim_ycm: this Vim has no Python 3; YouCompleteMe stays off" >&2
+		return 0
+	fi
+
+	# ycm_core.YcmCoreVersion() against ycmd's CORE_VERSION, as YouCompleteMe
+	# itself checks before it starts ("YCM core library too old").
+	if [ -f "$ycmd/ycm_core$ext" ] &&
+		[ "$(cd "$ycmd" && "/usr/bin/python$py" -c 'import ycm_core; print(ycm_core.YcmCoreVersion())' 2>&1)" = "$(cat "$ycmd/CORE_VERSION")" ]; then
+		return 0
+	fi
+
+	echo "Building YouCompleteMe for Python $py ..."
+	apt_install_extra cmake build-essential "python$py-dev"
+	local tool
+	# python3.X-config comes with python3.X-dev, the headers the build needs.
+	for tool in cmake g++ "/usr/bin/python$py" "python$py-config"; do
+		if ! command -v "$tool" > /dev/null; then
+			echo "vim_ycm: $tool is missing; YouCompleteMe stays off" >&2
+			return 0
+		fi
+	done
+	# The build's scratch files go to TMPDIR; keep them off /tmp (often RAM).
+	local build="${XDG_CACHE_HOME:-$HOME/.cache}/rcfiles-ycm-build"
+	mkdir -p "$build"
+	# --clangd-completer also downloads clangd for C and C++ (YouCompleteMe
+	# publishes it for x86_64 and aarch64). Python completion needs nothing
+	# more than ycm_core.
+	(cd "$ycm" && TMPDIR="$build" "/usr/bin/python$py" ./install.py --clangd-completer) ||
+		echo "vim_ycm: building YouCompleteMe failed; see above. It stays off until it builds" >&2
+	rm -rf "$build"
+}
+
+function awesome {
+	# The awesome window manager and the GNOME panel session around it
+	# (awesome/setup.sh). Run by name only, `./setup.sh awesome`: it installs
+	# some sixty desktop packages, which a desktop needs only if it is to run
+	# awesome.
+	(cd "$RCFILES/awesome" && ./setup.sh)
+}
+
 # With arguments, run only the named steps (the function names below) and stop,
 # e.g. after a change to one unit on a host where nothing else should be redone
 # or restarted:
@@ -1275,13 +1432,7 @@ tmux_saver
 claude_sessions_backup
 claude_update
 claude_remote_control
-
-if [ $SERVER -ne 1 ]; then
-	(
-		cd awesome
-		./setup.sh
-	)
-fi
+vim_ycm
 
 # Run the Ubuntu version specific setup.
 #(

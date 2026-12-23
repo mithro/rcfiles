@@ -35,10 +35,13 @@ This script:
 3. Initializes all git submodules recursively
 4. Creates symlinks for configuration files from various directories (bash, git, vim, tmux, ssh, etc.) to `~/.{filename}`
 5. Supports hostname-specific configuration overrides using suffixes like `-$HOSTNAME`, `-$DOMAIN`, or `-$BASE_DOMAIN`
-6. Installs required packages (ascii, bpython, curl, git, htop, ipython3, mosh, tmux, zsh, and gitk for desktop systems)
+6. Installs required packages (ascii, bpython, curl, git, htop, ipython3, mosh, tmux, zsh, and gitk for desktop systems). Every `apt-get` goes through `apt_get`, which never asks (setup.sh is often run with no one to answer, and dpkg left systemd half configured once over a configuration file question), and packages that are only nice to have through `apt_install_extra`, which installs nothing that would upgrade an installed package
 7. Sets up SSH keys (either from a private git repository or generates local keys)
 8. Clones `~/github/mithro/dot-claude` and runs its `install.py`, which links the Claude Code configuration into `~/.claude`
 9. Links utilities from `bin/` to `~/bin/`
+10. Builds YouCompleteMe's `ycm_core` for the Python that the host's Vim embeds (`vim_ycm`; it installs `vim-nox` where Vim has no Python 3). `vim/vimrc` leaves YouCompleteMe out wherever it is not built, so Vim starts without complaint before the build
+
+The awesome window manager (`awesome/setup.sh`, some sixty desktop packages) is not part of the full run: `./setup.sh awesome` installs it.
 
 ## Architecture
 
@@ -63,7 +66,7 @@ The `linkit()` function in `setup.sh` implements a hostname-aware configuration 
 - `kitty/`: kitty terminal config; `ssh.conf` (symlinked to `~/.config/kitty/ssh.conf` by `kitty_conf()`) sets `share_connections no` so the ssh kitten doesn't override the `~/.ssh/config` ControlPath with its own `-o ControlPath=$XDG_RUNTIME_DIR/kssh-*` command-line injection; `select_word.py` (symlinked next to it) is a kitten for the double click bindings that selects a word without its trailing periods, turned on by two `mouse_map` lines in the unmanaged `kitty.conf` (see its docstring; tests in `bin/test_kitty_select_word.py`)
 - `bin/`: Utility scripts symlinked to `~/bin/`
 - `gdb/`: GDB configuration including gdb-dashboard submodule
-- `awesome/`: Awesome window manager configuration (for desktop systems)
+- `awesome/`: Awesome window manager configuration, installed only by `./setup.sh awesome`
 - `python/`: Python utility libraries
 - `other/`, `package/`, `ack/`, `kicad/`, `munin/`, `xorg/`: Additional configuration directories
 
