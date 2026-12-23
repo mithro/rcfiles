@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""ssh_config "Match exec" test: is this ssh connection in batch mode?
+
+Exits 0 when the ssh that ran this command was started with BatchMode=yes on
+its command line ("-o BatchMode=yes", "-oBatchMode=yes", ...), 1 otherwise.
+
+ssh_config has no Match criterion for an option's value and no token that
+expands to one, so the only way for a Match block to see BatchMode is to look
+at the command line of the ssh process that is evaluating it. That process is
+the nearest ancestor of this one named "ssh": ssh runs a Match exec command as
+"$SHELL -c COMMAND", and the shell either execs the command or forks it.
+
+Used by ssh/config so that batch-mode connections (scripts, cron jobs, agents)
+neither take over the clipboard-over-ssh forward nor become the ControlMaster;
+see the comments there and ssh/README.md.
+
+Limits, both of which fail towards "not batch mode", the behaviour before this
+script existed:
+
+* BatchMode set in a config file rather than on the command line is not seen.
+  A config block that sets it can set ClearAllForwardings/ControlMaster too.
+* Needs Linux's /proc. Elsewhere it always exits 1.
+"""
+
+import os
+import re
+import sys
+
+# Options of ssh(1) that take an argument, from the getopt string in ssh.c
+# (OpenSSH 10.2). Needed to tell "-o BatchMode=yes" from "-i -oBatchMode=yes",
+# where the latter is the name of an identity file.
+FLAGS_WITH_ARGUMENT = frozenset("bceilmopBDEFIJLOPQRSwW")
+
+# "BatchMode=yes", "batchmode yes", 'BatchMode = "yes"': ssh takes them all.
+BATCH_MODE = re.compile(
+    r'\s*batchmode(?:\s*=\s*|\s+)"?(yes|true|no|false)"?\s*$', re.IGNORECASE
+)
+
+# ssh -> [shell ->] this script, with some slack for a wrapper script.
+MAX_ANCESTORS = 5
+
+
+def batch_mode_from_argv(argv: list[str]) -> bool:
+    """Return whether ssh's command line (argv[0] included) sets BatchMode=yes.
+
+    Follows ssh.c: options are read up to the hostname and again after it, up
+    to the first word of the remote command. The first BatchMode given wins,
+    as for every ssh option.
+    """
+    args = argv[1:]
+    seen_host = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            # Ends this run of options. Before the host, the host follows and
+            # more options may follow that; after it, the command starts.
+            if seen_host:
+                return False
+            seen_host = True
+            i += 1
+            continue
+        if not arg.startswith("-") or arg == "-":
+            if seen_host:
+                return False  # first word of the remote command
+            seen_host = True
+            continue
+        # One or more clustered flags, e.g. "-AT" or "-qoBatchMode=yes".
+        for j in range(1, len(arg)):
+            flag = arg[j]
+            if flag not in FLAGS_WITH_ARGUMENT:
+                continue
+            value = arg[j + 1 :]
+            if not value:
+                if i >= len(args):
+                    return False  # option is missing its argument
+                value = args[i]
+                i += 1
+            if flag == "o":
+                match = BATCH_MODE.match(value)
+                if match:
+                    return match.group(1).lower() in ("yes", "true")
+            break  # the rest of this word was the flag's argument
+    return False
+
+
+def parent_pid(pid: int) -> int:
+    with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as status:
+        for line in status:
+            if line.startswith("PPid:"):
+                return int(line.split()[1])
+    return 0
+
+
+def invoking_ssh_argv() -> list[str] | None:
+    """Return the argv of the nearest ancestor process named "ssh", if any."""
+    pid = os.getppid()
+    try:
+        for _ in range(MAX_ANCESTORS):
+            if pid <= 1:
+                return None
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as comm:
+                name = comm.read().strip()
+            if name == "ssh":
+                with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
+                    raw = cmdline.read()
+                return [os.fsdecode(word) for word in raw.split(b"\0")[:-1]]
+            pid = parent_pid(pid)
+    except (OSError, ValueError):
+        # No /proc, or the process went away while we were looking.
+        return None
+    return None
+
+
+def main() -> int:
+    argv = invoking_ssh_argv()
+    if argv is None:
+        return 1
+    return 0 if batch_mode_from_argv(argv) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
