@@ -1,0 +1,15 @@
+# ~/.bash_profile: linked by setup.sh (`linkit bash`). A login bash reads it
+# in place of ~/.profile.
+#
+# Debian's and Ubuntu's ~/.profile source ~/.bashrc, whose bash/include/path
+# puts ~/.local/claude-profile/bin first, and then put ~/bin and ~/.local/bin
+# ahead of it again. A login shell (ssh to a host whose shell is bash, or
+# tmux/zprofile's `exec bash -l`) then ran Claude Code's own `claude`
+# (~/.local/bin/claude) and not claude-profile's. So read ~/.profile as
+# before, then put PATH right.
+if [ -f "$HOME/.profile" ]; then
+    . "$HOME/.profile"
+fi
+if [ -f "$HOME/rcfiles/bash/include/path" ]; then
+    . "$HOME/rcfiles/bash/include/path"
+fi

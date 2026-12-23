@@ -458,7 +458,10 @@ function uv_install {
 	fi
 
 	echo "Installing uv..."
-	curl -LsSf https://astral.sh/uv/install.sh | sh
+	# UV_NO_MODIFY_PATH: rcfiles puts ~/.local/bin on PATH itself
+	# (bash/include/path, zsh/zshenv). Without it the installer appends a line
+	# to ~/.bash_profile and ~/.zshenv, which are links into this checkout.
+	curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh
 }
 
 function ssh_agent {
@@ -1244,6 +1247,7 @@ linkit git
 linkit other
 linkit package
 linkit tmux
+linkit zsh
 linkit vim
 
 pkgs

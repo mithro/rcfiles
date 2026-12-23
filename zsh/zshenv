@@ -1,0 +1,19 @@
+# ~/.zshenv: linked by setup.sh (`linkit zsh`). Every zsh reads it, the
+# non-interactive one ssh runs a command in too (`ssh host claude ...`),
+# which reads no other file of the user's.
+#
+# PATH as bash/include/path makes it for bash: ~/.local/bin and ~/bin on it,
+# and ~/.local/claude-profile/bin first, so that `claude` is claude-profile's
+# launcher (setup.sh's claude_profile step makes the symlink), not Claude
+# Code's own ~/.local/bin/claude, nor a /usr/local/bin/claude a host links
+# to it. "${path[@]}" rather than $path, so that it holds under KSH_ARRAYS too.
+if [[ -d $HOME/.local/bin && ${path[(Ie)$HOME/.local/bin]} -eq 0 ]]; then
+    path=("$HOME/.local/bin" "${path[@]}")
+fi
+if [[ -d $HOME/bin && ${path[(Ie)$HOME/bin]} -eq 0 ]]; then
+    path=("$HOME/bin" "${path[@]}")
+fi
+if [[ -e $HOME/.local/claude-profile/bin/claude ]]; then
+    path=("$HOME/.local/claude-profile/bin" "${path[@]:#$HOME/.local/claude-profile/bin}")
+fi
+export PATH
