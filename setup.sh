@@ -764,8 +764,11 @@ function claude_teleport {
 	# Hosts that already carry the repo as an ansible-rendered .sources
 	# (through the apt proxy) must not get a direct mith.ro .list beside it:
 	# that fails the apt_sources role's proxy-bypass assert (same guard as
-	# tmux_saver below).
-	if ! grep -qs 'go-claude-teleport' /etc/apt/sources.list.d/*.sources; then
+	# tmux_saver below). A .list from an earlier hand install counts too: a
+	# second source for the same URL with another keyring path makes apt
+	# refuse every source ("Conflicting values set for option Signed-By"),
+	# as it did on desktop.buddy on 2026-12-24.
+	if ! grep -qs 'go-claude-teleport' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; then
 		sudo install -d -m0755 /etc/apt/keyrings
 		curl -fsSL https://mith.ro/go-claude-teleport/go-claude-teleport.gpg \
 			| sudo tee /etc/apt/keyrings/go-claude-teleport.gpg > /dev/null
@@ -1059,7 +1062,8 @@ function tmux_saver {
 
 	# Hosts whose apt sources are ansible-managed (the ten64s) already carry
 	# the repo; don't fight the apt_sources role over the file.
-	if ! grep -qs 'go-tmux-saver' /etc/apt/sources.list.d/*.sources; then
+	# A .list from a hand install counts too (see claude_teleport).
+	if ! grep -qs 'go-tmux-saver' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; then
 		# Each suite is a SEPARATE flat repository, so the suite is part of the
 		# path -- the repo root has no Release file and apt 404s on it. The
 		# package is a static Go binary depending only on tmux (>= 3.5), so the
