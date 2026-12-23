@@ -157,6 +157,87 @@ def dequote(word):
     return word
 
 
+REDIRECT_RE = re.compile(r"(\d*|&)(<<<|<<-|<<|>>|<>|>\||<|>)(.*)\Z", re.DOTALL)
+
+
+def redirection(word):
+    """(operator, rest) when `word` begins a shell redirection — the operator,
+    a file descriptor number or & in front of it or not, rest whatever of its
+    target shares the word — else None."""
+    m = REDIRECT_RE.match(word)
+    if not m or (m.group(1) == "&" and m.group(2) not in (">", ">>")):
+        return None
+    return m.group(2), m.group(3)
+
+
+def glued_words(words, line):
+    """glued[i]: nothing stands between words[i] and words[i-1] on the line.
+    Best-effort False from wherever the line and the words stop agreeing."""
+    glued = [False] * len(words)
+    pos = 0
+    for i, w in enumerate(words):
+        end = len(line or "")
+        gap = pos
+        while gap < end and (line[gap] in " \t"):
+            gap += 1
+        if not w or not (line or "").startswith(w, gap):
+            break
+        glued[i] = i > 0 and gap == pos
+        pos = gap + len(w)
+    return glued
+
+
+def strip_redirections(words, cword, line=None):
+    """Drop shell redirections (>out, 2>>log, <in, <<EOF, <<<word) from words:
+    the shell takes them, so the command parsers must never see them. bash
+    splits `2>file` into 2, > and file and `<<- EOF` into <<, - and EOF; the
+    digit and the dash belong to an operator only when they touch it, which
+    `line` (COMP_LINE) tells. Returns (words, cword, target): target is None
+    when words[cword] is the command's own word to complete, "@files" when it
+    is the file of >, >>, <, <>, >| or &>, and "" when it is free text (a
+    here-document's delimiter, a here-string) that nothing can offer."""
+    if cword < 1 or not words:
+        return list(words), cword, None
+    glued = glued_words(words, line)
+    cur = words[cword] if cword < len(words) else ""
+    out = [words[0]]
+    i = 1
+    while i < cword:
+        w = words[i]
+        r = redirection(w)
+        if r is None:
+            if (
+                w.isdigit()
+                and i + 1 < len(words)
+                and glued[i + 1]
+                and redirection(words[i + 1])
+            ):
+                i += 1  # the file descriptor of the operator it touches
+                continue
+            out.append(w)
+            i += 1
+            continue
+        op, rest = r
+        i += 1
+        if rest:
+            continue  # operator and target in one word: nothing left of it
+        if op == "<<" and i < cword and words[i] == "-" and glued[i]:
+            i += 1  # `<<-` split by readline: the dash is the operator's
+        if i == cword:
+            out.append(cur)
+            return out, len(out) - 1, "" if op.startswith("<<") else "@files"
+        i += 1  # the finished target
+    r = redirection(cur)
+    if r is None:
+        out.append(cur)
+        return out, len(out) - 1, None
+    op, rest = r
+    # Completing the operator word itself: readline breaks words at < and >,
+    # so what it inserts lands after the operator.
+    out.append("")
+    return out, len(out) - 1, "" if op.startswith("<<") or rest else "@files"
+
+
 def run(argv, timeout=2, must_succeed=False):
     """stdout of argv, or '' on any failure — a completer must never raise.
 
@@ -827,13 +908,22 @@ def main(argv):
         cword = int(argv[1])
     except ValueError:
         return 2
-    words = [argv[2], *(dequote(w) for w in argv[3:])]
+    # Redirections are the shell's: drop them before any parser sees them,
+    # and answer a redirection's own target here.
+    raw, cword, target = strip_redirections(
+        argv[2:], cword, os.environ.get("COMP_LINE")
+    )
+    words = [raw[0], *(dequote(w) for w in raw[1:])]
     cmd = os.path.basename(words[0])
     try:
         cwd = os.getcwd()
     except OSError:  # the shell is sitting in a directory that was deleted
         cwd = os.environ.get("PWD") or "/"
-    if cmd == "claude-teleport":
+    if target is not None:
+        reply = Reply("")
+        if target:
+            reply.directive(target)
+    elif cmd == "claude-teleport":
         reply = complete_teleport(words, cword)
     elif cmd == "claude-resume":
         reply = complete_resume(words, cword)

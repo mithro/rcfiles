@@ -40,7 +40,10 @@ _claude_complete()
             $'\t@nosort') compopt -o nosort ;;
             *) COMPREPLY+=("$line") ;;
         esac
-    done < <(COLUMNS=${COLUMNS:-80} "$helper" "$cword" "${words[@]}")
+    # COMP_LINE is a shell variable, not exported: pass it on, the helper
+    # reads where words touch from it (`2>` is a redirection, `2 >` a word).
+    done < <(COLUMNS=${COLUMNS:-80} COMP_LINE=${COMP_LINE-} \
+        "$helper" "$cword" "${words[@]}")
 
     # For `--opt=value` readline replaces only what follows the '='.
     [[ $cur == -*=* ]] && cur=${cur#*=}

@@ -276,6 +276,73 @@ def test_fixtures():
     )
 
 
+def test_redirections():
+    """Redirections are the shell's, not the command's: the parsers never see
+    them, and the word after >, >>, <, <>, >| or &> completes as a file."""
+    S = cc.strip_redirections
+
+    check("redirect: > takes a file", S(["c", ">", ""], 2) == (["c", ""], 1, "@files"))
+    check(
+        "redirect: a partial target stays the word being completed",
+        S(["c", ">", "par"], 2) == (["c", "par"], 1, "@files"),
+    )
+    check(
+        "redirect: completing the bare operator appends a file",
+        S(["c", ">"], 1) == (["c", ""], 1, "@files"),
+    )
+    for op in (">>", "<", "<>", ">|", "&>", "&>>"):
+        got = S(["c", op, ""], 2)
+        check(f"redirect: {op} takes a file", got == (["c", ""], 1, "@files"), got)
+    check(
+        "redirect: a finished redirection vanishes",
+        S(["c", ">", "log", "--mo"], 3) == (["c", "--mo"], 1, None),
+    )
+    check(
+        "redirect: a here-document's delimiter is free text",
+        S(["c", "<<", ""], 2) == (["c", ""], 1, ""),
+    )
+    check(
+        "redirect: a here-string is free text",
+        S(["c", "<<<", ""], 2) == (["c", ""], 1, ""),
+    )
+    check(
+        "redirect: a finished here-document vanishes",
+        S(["c", "<<", "EOF", ""], 3, "c << EOF ") == (["c", ""], 1, None),
+    )
+    check(
+        "redirect: <<- keeps its glued dash with the operator",
+        S(["c", "<<", "-", "EOF", ""], 4, "c <<- EOF ") == (["c", ""], 1, None),
+    )
+    check(
+        "redirect: an unglued dash after << is the delimiter",
+        S(["c", "<<", "-", "EOF", ""], 4, "c << - EOF ") == (["c", "EOF", ""], 2, None),
+    )
+    check(
+        "redirect: a digit glued to the operator is its file descriptor",
+        S(["c", "2", ">", ""], 3, "c 2> ") == (["c", ""], 1, "@files"),
+    )
+    check(
+        "redirect: an unglued digit is the command's own word",
+        S(["c", "2", ">", ""], 3, "c 2 > ") == (["c", "2", ""], 2, "@files"),
+    )
+    check(
+        "redirect: digits and operator in one word",
+        S(["c", "2>", ""], 2) == (["c", ""], 1, "@files"),
+    )
+    check(
+        "redirect: a quoted operator is an argument",
+        S(["c", "'>'", "x"], 2) == (["c", "'>'", "x"], 2, None),
+    )
+    check(
+        "redirect: an operator with its file in one word vanishes",
+        S(["c", ">log", "--mo"], 2) == (["c", "--mo"], 1, None),
+    )
+    check(
+        "redirect: ordinary words pass through",
+        S(["c", "-p", "hi", ""], 3) == (["c", "-p", "hi", ""], 3, None),
+    )
+
+
 def test_sessions():
     """Session listing against a throwaway CLAUDE_CONFIG_DIR."""
     old = cc.CONFIG_DIR
@@ -534,6 +601,23 @@ def test_bash():
                 {"add", "list", "remove"} <= set(firsts(got)),
                 got,
             )
+            got = bash_complete(
+                "claude", "claude", "-p", "hi", ">", "", cwd=tmp,
+                line="claude -p hi > ",
+            )  # fmt: skip
+            check(
+                "bash claude: a redirection's target is a file",
+                sorted(got) == ["file.json", "subdir"],
+                got,
+            )
+            got = bash_complete(
+                "claude", "claude", "<<", "", cwd=tmp, line="claude << "
+            )
+            check(
+                "bash claude: a here-document's delimiter is not completed",
+                got == [],
+                got,
+            )
         else:
             skip("bash claude", "claude not installed")
 
@@ -784,6 +868,7 @@ def test_bash_tmux():
 
 if __name__ == "__main__":
     test_fixtures()
+    test_redirections()
     test_sessions()
     test_live_claude()
     test_live_teleport()

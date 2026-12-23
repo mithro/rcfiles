@@ -52,6 +52,10 @@ The only hand-maintained data is in `bin/claude-complete`: the `MODELS` list
 (no binary reports model names) and the small tables saying which argument
 wants a host, a session, a path and so on.
 
+Shell redirections on the line (`claude -p hi > out.log 2>&1`) are the
+shell's, not claude's: the parser never sees them, the file of one completes
+as a file, and a here-document's delimiter is left alone.
+
 The help cache lives in `~/.cache/claude-complete/` and is keyed by the
 binary's real path and mtime, so it never needs clearing by hand.
 
