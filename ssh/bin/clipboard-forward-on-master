@@ -3,7 +3,7 @@
 #
 # ssh_config `Match exec` guard: succeed (exit 0) only for the FIRST (master)
 # connection to <host>:<port>, so that ONLY the master sets up the clipboard
-# RemoteForward.
+# RemoteForward -- and never for a batch-mode connection (see below).
 #
 # Why: with `ControlMaster auto`, a second multiplexed connection that
 # re-requests
@@ -19,6 +19,15 @@
 # `master-%r@host:port` and the jump-host `master-%j-%r@host:port` form (which
 # renders a double dash when %j is empty). If ~/.ssh/tmp has no master socket
 # the glob stays literal, `[ -S ... ]` is false, and we exit 0 (be the master).
+#
+# Batch mode: a connection started with -o BatchMode=yes (a script, a cron job,
+# an agent) never gets the forward, master or not. It is not where the
+# clipboard is wanted, it would unlink the socket of the interactive session
+# that is using it (one from another machine has no master socket here), and
+# sshd removes the socket again as soon as the batch command ends. ssh/config
+# also stops such a connection from becoming the master in the first place.
+"${0%/*}/ssh-batch-mode" && exit 1
+
 host=$1
 port=$2
 for sock in "$HOME"/.ssh/tmp/master-*@"$host":"$port"; do
