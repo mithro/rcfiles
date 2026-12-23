@@ -19,6 +19,9 @@ PLUGINS = [
     {"id": "episodic-memory@superpowers-marketplace", "scope": "user"},
     {"id": "hook-x@mithro-personal", "scope": "user", "enabled": False},
     {"id": "proj-only@somewhere", "scope": "project"},
+    # Claude Code's own plugins: no installPath, and `plugin update`
+    # answers "not found" for them.
+    {"id": "cc-plugin-flag@builtin", "scope": "user", "version": "unknown"},
 ]
 
 # The stub logs each call and fails `plugin update` for any id in $STUB_FAIL.
@@ -85,7 +88,7 @@ def main():
             "plugin update --scope user hook-x@mithro-personal",
         ]
         check(
-            "updates every user-scope plugin, skips project scope",
+            "updates every user-scope plugin, skips project scope and built-ins",
             calls == expected,
             calls,
         )
