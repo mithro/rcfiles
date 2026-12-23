@@ -110,10 +110,13 @@ test: $(VENV_STAMP)
 # git ls-files enumerates precisely what CI checks out. It honours .gitignore
 # and omits submodule contents, which is what the old -path exclusions
 # (vim/bundle, gdb/gdb-dashboard, tmux/plugins/tpm) were doing by hand.
+# bash/completion/* are extensionless (named for the command they complete),
+# so the globs cannot catch them: name the two bash files outright.
 shellcheck: | $(VENV_STAMP)
 	@echo "Running ShellCheck..."
 	@git ls-files -z '*.sh' '*.bash' \
 		| xargs -0 --no-run-if-empty $(SHELLCHECK) --severity=warning
+	@$(SHELLCHECK) --severity=warning bash/completion/claude bash/completion/tmux
 	@echo "✓ ShellCheck passed"
 
 # Python linting with ruff

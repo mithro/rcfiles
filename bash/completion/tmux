@@ -1,4 +1,5 @@
 # tmux(1) completion, local additions                      -*- shell-script -*-
+# shellcheck shell=bash
 #
 # The real work is done by bash-completion's own tmux completion, which asks
 # the running tmux for its commands and flags (so it is always current). It is
