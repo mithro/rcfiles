@@ -146,7 +146,13 @@ def main():
             parts[:1] == [os.path.join(home, ".local", "claude-profile", "bin")]
             and parts.count(os.path.join(home, ".local", "claude-profile", "bin")) == 1
             and os.path.join(home, ".local", "bin") in parts
-            and parts.index(os.path.join(home, ".local", "bin")) < parts.index(sysbin)
+            # Debian's /etc/profile sets PATH outright, dropping the stand-in
+            # for /usr/local/bin; Ubuntu's leaves it.
+            and (
+                sysbin not in parts
+                or parts.index(os.path.join(home, ".local", "bin"))
+                < parts.index(sysbin)
+            )
         )
         check(
             "bash login PATH: claude-profile once and first, ~/.local/bin before the system",
@@ -154,8 +160,56 @@ def main():
             r.stdout.strip(),
         )
         if shutil.which("zsh"):
+            for name, opts in (
+                ("zsh", []),
+                ("zsh with KSH_ARRAYS", ["-o", "ksharrays"]),
+            ):
+                r = subprocess.run(
+                    ["zsh", *opts, "-c", 'echo "$PATH"'],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    cwd=home,
+                )
+                parts = r.stdout.strip().split(":")
+                ok = (
+                    parts[:3]
+                    == [
+                        os.path.join(home, ".local", "claude-profile", "bin"),
+                        os.path.join(home, "bin"),
+                        os.path.join(home, ".local", "bin"),
+                    ]
+                    and parts.count(
+                        os.path.join(home, ".local", "claude-profile", "bin")
+                    )
+                    == 1
+                    and parts[3:] == (sysbin + ":/usr/bin:/bin").split(":")
+                )
+                check(
+                    f"{name} PATH: claude-profile, ~/bin, ~/.local/bin, then the system",
+                    ok,
+                    r.stdout.strip(),
+                )
+
+        # A shell started from one: PATH is inherited, and the directory must
+        # still be there once, and first.
+        cp_dir = os.path.join(home, ".local", "claude-profile", "bin")
+        nested = [
+            (
+                "bash login in a bash login",
+                ["bash", "-l", "-c", 'bash -l -c "echo \\$PATH"'],
+            )
+        ]
+        if shutil.which("zsh"):
+            nested.append(("zsh in a zsh", ["zsh", "-c", 'zsh -c "echo \\$PATH"']))
+            nested.append(
+                ("zsh in a bash login", ["bash", "-l", "-c", 'zsh -c "echo \\$PATH"'])
+            )
+        for name, argv in nested:
             r = subprocess.run(
-                ["zsh", "-c", 'echo "$PATH"'],
+                argv,
                 env=env,
                 check=False,
                 capture_output=True,
@@ -164,19 +218,9 @@ def main():
                 cwd=home,
             )
             parts = r.stdout.strip().split(":")
-            ok = (
-                parts[:3]
-                == [
-                    os.path.join(home, ".local", "claude-profile", "bin"),
-                    os.path.join(home, "bin"),
-                    os.path.join(home, ".local", "bin"),
-                ]
-                and parts.count(os.path.join(home, ".local", "claude-profile", "bin"))
-                == 1
-            )
             check(
-                "zsh PATH: claude-profile, ~/bin, ~/.local/bin, then the system",
-                ok,
+                f"{name}: claude-profile once and first",
+                parts[:1] == [cp_dir] and parts.count(cp_dir) == 1,
                 r.stdout.strip(),
             )
 
