@@ -981,11 +981,13 @@ function claude_plugin_disable {
 	# directory (claude_config_dirs) where it is installed and still on.
 	# Looking first keeps "already disabled" and "not found" out of the log
 	# for every profile on every run.
-	local plugin=$1 dir enabled
+	local plugin=$1 dir list enabled
 	while IFS= read -r dir; do
-		if ! enabled=$(claude_in "$dir" plugin list --json |
-			jq -r --arg p "$plugin" \
-				'.[] | select(.id == $p and .scope == "user") | .enabled'); then
+		# Two steps, not a pipe: without pipefail a pipe's status is jq's,
+		# which succeeds on the empty output of a `plugin list` that failed.
+		if ! list=$(claude_in "$dir" plugin list --json) ||
+			! enabled=$(jq -r --arg p "$plugin" \
+				'.[] | select(.id == $p and .scope == "user") | .enabled' <<< "$list"); then
 			echo "claude_plugin_disable: cannot list plugins in ${dir:-~/.claude}; $plugin not checked" >&2
 			continue
 		fi
