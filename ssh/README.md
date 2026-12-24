@@ -133,7 +133,11 @@ decide that:
 - **`bin/ssh-batch-mode`** — succeeds when the ssh evaluating the config was
   started with `BatchMode=yes` on its command line. ssh_config cannot match on
   an option's value, so it reads the command line of its ancestor `ssh`
-  process from `/proc`. `BatchMode` set in a config file is not seen.
+  process from `/proc`. `BatchMode` set in a config file is not seen, and
+  neither is batch mode on the hop to a jump host (`-J`, `ProxyJump`): ssh
+  starts that as an ssh of its own, without the user's `-o` options. It never
+  forwards the clipboard (`-W` clears forwardings), but it can become the jump
+  host's ControlMaster.
 
 Batch-mode connections are scripts, cron jobs and agents: not where the
 clipboard is wanted. Before they were excluded, one made while no master
