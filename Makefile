@@ -137,7 +137,7 @@ python-format: | $(VENV_STAMP)
 # Auto-format Python files with ruff
 python-fix: | $(VENV_STAMP)
 	@echo "Auto-formatting Python files..."
-	@$(RUFF) format python/ bin/*.py backup/*.py --exclude vim/ --exclude gdb/
+	@$(RUFF) format python/ bin/*.py ssh/tests/*.py $(PY_SCRIPTS) backup/*.py --exclude vim/ --exclude gdb/
 	@echo "✓ Python files formatted"
 
 # YAML linting with yamllint
