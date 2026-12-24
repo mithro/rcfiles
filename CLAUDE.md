@@ -85,6 +85,7 @@ The `linkit()` function in `setup.sh` implements a hostname-aware configuration 
 - SSH keys stored in `ssh/keys/` (not tracked in main repository)
 - On server installations, authorized_keys are downloaded from `github.com/mithro.keys` with local `ssh/authorized_keys` appended if present
 - **Agent multiplexing**: `ssh-agent-mux` provides a stable `SSH_AUTH_SOCK` (`~/.ssh/agent/mux.sock`) that multiplexes a local ssh-agent with the SSH-forwarded agent, surviving tmux reattach and SSH reconnect. Config in `ssh/ssh-agent-mux.toml`, startup logic in `tmux/zprofile`, ssh-add wrapper in `bin/ssh-add`. See `ssh/README.md` for architecture details.
+- **Clipboard forward**: `*.mithis.com` connections forward the clipboard-over-ssh socket to the server's `~/.ssh/clipboard.sock`, one per server, which each connection that requests it takes over. Two `Match exec` guards decide who requests it: `ssh/bin/clipboard-forward-on-master` (only the ControlMaster), and `ssh/bin/ssh-batch-mode`, which reads the invoking ssh's command line from `/proc` and makes a `-o BatchMode=yes` connection (a script, cron job or agent) never request it and never become the master. `BatchMode` set in a config file is not seen. See `ssh/README.md`; test with `ssh/tests/test_clipboard_forward_batch_mode.py`
 
 **Tmux Session Persistence:**
 - TPM (tmux plugin manager) is a pinned git submodule at `tmux/plugins/tpm`; managed plugins live outside the repo in `~/.tmux/plugins/` via `TMUX_PLUGIN_MANAGER_PATH`
