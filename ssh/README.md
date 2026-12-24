@@ -106,3 +106,47 @@ SSH sessions.
 ```bash
 uv run ssh/tests/test_forwarded_agent_symlink.py
 ```
+
+## Clipboard Forwarding (clipboard-over-ssh)
+
+`config` forwards the local clipboard-over-ssh socket to `*.mithis.com` hosts:
+
+```
+RemoteForward ~/.ssh/clipboard.sock ~/.ssh/clipboard-over-ssh.sock
+StreamLocalBindUnlink yes
+```
+
+There is one `~/.ssh/clipboard.sock` per server, and whichever connection
+requests the forward unlinks the one already there and binds its own; sshd
+removes it again when that connection ends. So the forward is requested only
+by the connection that should own it. Two `Match exec` helpers in `bin/`
+decide that:
+
+| Connection | Clipboard forward | ControlMaster |
+|------------|-------------------|---------------|
+| Interactive, no master socket yet | yes | becomes the master |
+| Interactive, master socket exists | no (reuses the master's) | slave |
+| Batch mode (`-o BatchMode=yes`) | never | never the master; slave if one exists |
+
+- **`bin/clipboard-forward-on-master`** — succeeds only for the first
+  (master) connection to a host, and never for a batch-mode one.
+- **`bin/ssh-batch-mode`** — succeeds when the ssh evaluating the config was
+  started with `BatchMode=yes` on its command line. ssh_config cannot match on
+  an option's value, so it reads the command line of its ancestor `ssh`
+  process from `/proc`. `BatchMode` set in a config file is not seen, and
+  neither is batch mode on the hop to a jump host (`-J`, `ProxyJump`): ssh
+  starts that as an ssh of its own, without the user's `-o` options. It never
+  forwards the clipboard (`-W` clears forwardings), but it can become the jump
+  host's ControlMaster.
+
+Batch-mode connections are scripts, cron jobs and agents: not where the
+clipboard is wanted. Before they were excluded, one made while no master
+existed on this machine took the socket from whichever interactive session
+owned it (one from another machine, say) and left nothing when it finished.
+They are also kept from becoming the master, because an interactive connection
+made while such a master was running would be its slave: no clipboard, and
+killed along with the script.
+
+```bash
+uv run ssh/tests/test_clipboard_forward_batch_mode.py
+```

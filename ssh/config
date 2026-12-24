@@ -9,6 +9,18 @@
 # Match only fires when that Match succeeds.
 Include ~/.ssh/config_extra
 
+# Batch-mode connections (-o BatchMode=yes: scripts, cron jobs, agents) reuse a
+# ControlMaster that already exists but never become one. Must stay ahead of
+# "Host *" to win over its "ControlMaster auto" (first value wins).
+#
+# Why: only the master carries the clipboard-over-ssh forward (see the
+# *.mithis.com block below), and a batch-mode connection never requests it. If
+# one became the master, an interactive connection made while it was running
+# would be its slave, with no clipboard, and would die with it when the script
+# was killed.
+Match exec "~/rcfiles/ssh/bin/ssh-batch-mode"
+	ControlMaster no
+
 # Default Options
 Host *
 	# Store known_hosts entries in plain text: Debian/Ubuntu ship
@@ -139,6 +151,9 @@ Host *.mithis.com
 # then falls back to the headless real xclip: "Can't open display"). The exec
 # guard (ssh/bin/clipboard-forward-on-master) applies the forward only when no
 # master socket exists yet for this host, so slaves reuse the master's socket.
+# It also refuses batch-mode connections (-o BatchMode=yes): one of those must
+# not unlink the socket an interactive session -- perhaps from another machine
+# -- is using, only for sshd to remove it again when the batch command ends.
 Match host *.mithis.com exec "~/rcfiles/ssh/bin/clipboard-forward-on-master %h %p"
 	RemoteForward ${HOME}/.ssh/clipboard.sock ${HOME}/.ssh/clipboard-over-ssh.sock
 	StreamLocalBindUnlink yes
