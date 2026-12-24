@@ -244,7 +244,8 @@ PARSER_CASES = [
     ([HOST, "-o", "BatchMode=yes", "uptime"], True),
     ([HOST, "uptime", "-o", "BatchMode=yes"], False),
     ([HOST, "--", "-o", "BatchMode=yes"], False),
-    (["--", HOST, "-o", "BatchMode=yes"], True),
+    (["--", HOST, "-o", "BatchMode=yes"], False),
+    (["-o", "BatchMode=yes", "--", HOST], True),
     (["-o"], False),
     ([], False),
 ]

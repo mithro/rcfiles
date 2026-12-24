@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -IS
 """ssh_config "Match exec" test: is this ssh connection in batch mode?
 
 Exits 0 when the ssh that ran this command was started with BatchMode=yes on
@@ -14,13 +14,19 @@ Used by ssh/config so that batch-mode connections (scripts, cron jobs, agents)
 neither take over the clipboard-over-ssh forward nor become the ControlMaster;
 see the comments there and ssh/README.md.
 
-Limits, both of which fail towards "not batch mode", the behaviour before this
+Limits, all of which fail towards "not batch mode", the behaviour before this
 script existed:
 
 * BatchMode set in a config file rather than on the command line is not seen.
   A config block that sets it can set ClearAllForwardings/ControlMaster too.
+* The hop to a jump host (-J, ProxyJump) is an ssh of its own, started by ssh
+  as "ssh ... -W host:port jump" without the user's -o options, so it is not
+  batch mode here. -W means it never forwards the clipboard, but it can still
+  become the jump host's ControlMaster.
 * Needs Linux's /proc. Elsewhere it always exits 1.
 """
+
+from __future__ import annotations
 
 import os
 import re
@@ -54,13 +60,10 @@ def batch_mode_from_argv(argv: list[str]) -> bool:
         arg = args[i]
         i += 1
         if arg == "--":
-            # Ends this run of options. Before the host, the host follows and
-            # more options may follow that; after it, the command starts.
-            if seen_host:
-                return False
-            seen_host = True
-            i += 1
-            continue
+            # Ends option parsing for good: ssh reads no options after it,
+            # before the host or after it (it sets opt_terminated). What
+            # follows is the host and the remote command.
+            return False
         if not arg.startswith("-") or arg == "-":
             if seen_host:
                 return False  # first word of the remote command
